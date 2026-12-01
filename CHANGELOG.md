@@ -9,10 +9,6 @@ They are a draft until the owner approves them.
 
 ### Added
 
-- A separate CI job syntax-checks and statically analyzes tracked maintenance
-  scripts with a SHA-256-verified ShellCheck binary, without running the scripts
-  or changing the deployed Mac (#432).
-
 - A backup also holds the operator's public key and the installed
   `com.homelab.*` service definitions, with a hash each, and its restore check
   writes them into `config/` beside the restored database. Secrets stay out.
@@ -78,6 +74,9 @@ They are a draft until the owner approves them.
   a daily, weekly or every-N-minutes rule. A schedule can start work but never
   approve it. An unsigned or altered schedule is refused and logged
   ([#361](https://github.com/roshanaryal1/home-lab/issues/361)).
+- A separate CI job syntax-checks and statically analyzes tracked maintenance
+  scripts with a SHA-256-verified ShellCheck binary, without running the scripts
+  or changing the deployed Mac (#432).
 
 ### Fixed
 
