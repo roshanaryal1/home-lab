@@ -1,8 +1,10 @@
 # Releasing a citable version (item 8.2, #83)
 
 `CITATION.cff` at the repo root is validated in CI (`tests/test_citation.py`)
-and kept in step with `pyproject.toml`. A DOI needs one thing only the
-repository owner can do.
+and kept in step with `pyproject.toml` and the release status in `CHANGELOG.md`.
+An unreleased version must not have a `date-released` field. The date is added
+when the owner publishes the version, and must match the dated changelog heading.
+A DOI needs one thing only the repository owner can do.
 
 ## Once, by the owner
 
@@ -13,19 +15,23 @@ repository owner can do.
 
 ## Per paper, or per version worth citing
 
-- [ ] Bump `version` in `pyproject.toml` and in `CITATION.cff` together, and
-      set `date-released`. The test fails if they differ.
-- [ ] Update CHANGELOG.md: move the Unreleased notes under a
-      `## [<version>] - <date>` heading, and leave an empty `## [Unreleased]`
-      heading above it for the next notes. `tests/test_changelog.py` fails if
-      the heading for the version in `pyproject.toml` is missing, or if
-      Unreleased is not the first heading.
+- [ ] Bump `version` in `pyproject.toml` and in `CITATION.cff` together.
+      Keep `date-released` absent while the release does not exist.
+- [ ] Move the notes from CHANGELOG.md's Unreleased section to
+      `## [<version>] - unreleased`, leaving `## [Unreleased]` above it
+      for subsequent work. These headings keep CI green without claiming
+      that a version has already been published.
 - [ ] Run the evaluation on the mini (`lab eval run`, section 14 of
       `ops/mac-mini-setup.md`) and commit the sealed record, so the release
       contains the exact code, task set and result.
-- [ ] Publish a GitHub release for that tag. Zenodo archives it and mints a
-      DOI; paste the DOI badge into the README and add `doi:` to `CITATION.cff`
-      in the next commit.
+- [ ] Tag the intended commit and publish a GitHub release. Confirm that
+      the GitHub release exists before claiming a release date in metadata.
+      Zenodo archives it and mints a DOI.
+- [ ] In a post-publication metadata commit, replace the changelog version
+      heading's `unreleased` with the actual ISO date, add the same
+      `date-released` to `CITATION.cff`, and add the DOI from Zenodo to
+      `CITATION.cff` and the README. Citation tests check these local
+      fields agree; they do not prove a GitHub release exists.
 
 ## Versioning and compatibility (draft)
 
@@ -71,6 +77,7 @@ How long a version gets fixes: owner to decide.
 - `LAB_BACKUP_DIR`: the backup folder, when `backup --to` is not given.
 - `LAB_LOG_DIR`: the folder for the supervisor's rotating JSON logs, when
   `--log-dir` is not given.
+- `LAB_LOG_LEVEL`: the supervisor's logging level.
 - `LAB_MCP_SERVERS`: the MCP server list. The default is
   `/etc/homelab/mcp.json`.
 - `LAB_REPO_SOURCES`: the signed repository source list, used by
@@ -87,6 +94,14 @@ How long a version gets fixes: owner to decide.
   macOS Keychain when the variable is not set.
 - `LAB_ALERT_KIND`: set by `lab/alert.py` for the operator's alert hook, to a
   fixed lowercase word.
+
+**Operator inspection.** `lab config show` (or `lab config show --json`)
+lists a fixed set of documented environment variable names and reports only
+`set` or `unset` based on whether the variable exists, including empty values.
+It never prints values, including paths or URLs. Names
+under `LAB_SECRET_*` are shown as a single group. The command does not open
+the queue, Keychain or a service's environment, and reports presence only,
+not configuration validity. See [INSTALL.md](../docs/INSTALL.md).
 
 **Not covered.** Internal modules in `lab/` that the table does not name, the
 wording of log lines and of CLI help text, the dashboard page, the layout of

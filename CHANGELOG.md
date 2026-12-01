@@ -13,6 +13,14 @@ They are a draft until the owner approves them.
   checks, recovery boundaries and a standard fresh-Mac validation record.
   These docs do not claim a new hardware test passed (#435).
 
+- `lab config show [--json]`: a read-only, fixed-allowlist view of whether
+  documented environment settings are set. It prints no raw values and groups
+  secret variables without revealing their names. It works without a queue
+  database and does not query Keychain or other processes. A malformed
+  `lab config` invocation exits 2 with a fixed error that repeats none of its
+  arguments, and building the parser no longer reads the environment values
+  other commands use as defaults (#428).
+
 - Reproducible SVG of H1's registered and H1b's exploratory result,
   generated from SHA-256-pinned run records; it changes no registered
   outcome or frozen data (#321).
@@ -23,6 +31,9 @@ They are a draft until the owner approves them.
   `lab restore --plan MANIFEST` prints the runbook's new steps for putting a
   backup back into service, without running sudo
   ([#339](https://github.com/roshanaryal1/home-lab/issues/339)).
+- A supply-chain workflow audits all resolved Python dependencies for known
+  advisories and saves a validated CycloneDX v1.5 SBOM as a PR artifact.
+  It does not publish or attest a release (#430).
 - `lab update --verify COMMIT [--backup-dir DIR]`: a read-only check after the
   owner's update run. It checks that it runs from the deployed code, that the
   checkout is at `COMMIT` and that the update's backup is from the last 24 hours,
