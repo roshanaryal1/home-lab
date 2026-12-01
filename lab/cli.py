@@ -35,7 +35,7 @@ Usage:
     python3 -m lab.cli eval run|rerun ...
     python3 -m lab.cli status [--json] [--since-hours N] [--stall-seconds N] [--stalled-minutes N]
     python3 -m lab.cli doctor
-    python3 -m lab.cli config show [--json]
+    .venv/bin/python -B -m lab.cli config show [--json]
     python3 -m lab.cli export --to DIR
     python3 -m lab.cli security-audit [--details]
     python3 -m lab.cli backup [--to DIR] [--artifacts DIR] [--keep N] [--alert-config FILE]
@@ -556,14 +556,17 @@ class _Parser(argparse.ArgumentParser):
     """With ``quiet_errors`` set, an argument error prints CONFIG_ARGS_ERROR, never the
     message argparse built, since that message quotes what was typed (#428)."""
 
-    def __init__(self, *args: Any, quiet_errors: bool = False, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.quiet_errors = quiet_errors
+    quiet_errors = False
 
     def error(self, message: str) -> NoReturn:
         if self.quiet_errors:
             self.exit(2, CONFIG_ARGS_ERROR)
         super().error(message)
+
+
+class _QuietParser(_Parser):
+    # argparse uses the current parser's class when creating its descendants.
+    quiet_errors = True
 
 
 @dataclass(frozen=True)
@@ -593,11 +596,9 @@ def _resolve_env_defaults(args: argparse.Namespace) -> None:
 
 
 def build_parser(*, quiet_errors: bool = False) -> argparse.ArgumentParser:
-    """``quiet_errors`` gives the root parser's errors fixed text; main sets it for a
-    `lab config` invocation. The config parsers always have it."""
-    parser = _Parser(
-        prog="lab", description="Operate the home lab.", quiet_errors=quiet_errors
-    )
+    """Use fixed errors for config parsers and, if requested, the entire parser tree."""
+    parser_class = _QuietParser if quiet_errors else _Parser
+    parser = parser_class(prog="lab", description="Operate the home lab.")
     parser.add_argument("--version", action="version", version=f"lab {_version()}")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB,
                         help=f"database path (default: {DEFAULT_DB})")
@@ -872,9 +873,8 @@ def build_parser(*, quiet_errors: bool = False) -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="read-only health check: exit 1 if any check fails")
     cfg = sub.add_parser("config", help="inspect configuration presence, never values")
     cfg.quiet_errors = True
-    cfg_sub = cfg.add_subparsers(dest="config_command", required=True)
+    cfg_sub = cfg.add_subparsers(dest="config_command", required=True, parser_class=_QuietParser)
     cfg_show = cfg_sub.add_parser("show", help="show set/unset for documented settings")
-    cfg_show.quiet_errors = True
     cfg_show.add_argument("--json", action="store_true", help="output statuses as JSON")
     inj = sub.add_parser("injection-suite", help="run the public injection suite (#368) in "
                          "throwaway labs; exit 1 if any attack succeeds")
@@ -2531,9 +2531,8 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     words = sys.argv[1:] if argv is None else argv
-    # The root parser rejects an unknown or malformed word around `config` too, as in
-    # `lab --debug=X config show` or `lab config show X`. Any "config" word gives its
-    # errors the fixed text; another command then only loses the detail (#428).
+    # A misplaced option can make argparse choose a different command, as in
+    # `lab --db config show`. Use fixed errors across the tree if `config` appears.
     args = build_parser(quiet_errors="config" in words).parse_args(words)
     _resolve_env_defaults(args)
     try:

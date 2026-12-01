@@ -134,6 +134,9 @@ MALFORMED = [
     [f"--d={CANARY}", "config", "show"],
     [f"--{CANARY}", "config", "show"],
     ["--db", "unused.db", f"--debug={CANARY}", "config", "show"],
+    # A missing database value routes parsing to another command's parser.
+    ["--db", "config", "show", f"--help={CANARY}"],
+    ["--db", "config", "repo", "list", f"--help={CANARY}"],
 ]
 
 
@@ -155,12 +158,18 @@ def test_a_malformed_config_invocation_never_repeats_its_arguments(
     assert captured.err == CONFIG_ARGS_ERROR
 
 
-def test_other_commands_keep_the_argparse_message(capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(("argv", "detail"), [
+    (["tasks", "--no-such-option"], "unrecognized arguments: --no-such-option"),
+    (["repo", "list", "--help=unexpected"], "ignored explicit argument 'unexpected'"),
+])
+def test_other_commands_keep_the_argparse_message(
+    argv: list[str], detail: str, capsys: pytest.CaptureFixture[str],
+) -> None:
     """The fixed text is for config invocations, not a change to every error."""
     with pytest.raises(SystemExit) as exc:
-        main(["tasks", "--no-such-option"])
+        main(argv)
     assert exc.value.code == 2
-    assert "unrecognized arguments: --no-such-option" in capsys.readouterr().err
+    assert detail in capsys.readouterr().err
 
 
 class NamesOnlyEnviron(MutableMapping[str, str]):
