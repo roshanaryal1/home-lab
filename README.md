@@ -342,6 +342,10 @@ tests/               pytest suite
 
 ## Running the tests
 
+The `shell-lint` workflow checks tracked `*.sh` files without executing
+them. See [docs/SHELL-VALIDATION.md](docs/SHELL-VALIDATION.md) for the
+checker, severity threshold and limits.
+
 The `supply-chain` workflow audits locked Python dependencies and saves a
 CycloneDX SBOM on every PR. Its reproducible commands, network requirements
 and coverage limits are in [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md).
