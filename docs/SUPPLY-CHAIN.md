@@ -8,13 +8,14 @@ Tracked in #430 and the January milestone #341.
 and on pushes to `main`. It uses the committed `uv.lock`, and it does not
 write an updated lockfile.
 
-1. `uv audit --locked` checks the resolved dependency set, including optional
-   and development dependencies, for known vulnerabilities and adverse package
+1. `uv audit --locked` checks the resolved dependency set, including all extras
+   and dependency groups, for known vulnerabilities and adverse package
    statuses. It queries OSV over the network and fails the job for a failed
    audit or service error. It does not claim to detect undisclosed defects.
-2. `uv export --locked --extra dev --format cyclonedx1.5 --output-file home-lab.cdx.json`
-   exports a CycloneDX v1.5 SBOM from the same lockfile. The job checks its
-   format and checks that it includes named runtime and development components.
+2. `uv export --locked --all-extras --all-groups --format cyclonedx1.5 --output-file home-lab.cdx.json`
+   exports a CycloneDX v1.5 SBOM with the same dependency scope. The job checks
+   the format and compares normalized package names and exact versions against
+   the lockfile, including the root project in `metadata.component`.
 3. The workflow stores `home-lab.cdx.json` as an Actions artifact named
    `python-dependencies-cyclonedx`, retained for 14 days. The export and
    upload still run when a vulnerability audit fails, but the audit failure
@@ -32,7 +33,7 @@ Use the uv version provided by your development environment:
 ```sh
 uv --version
 uv audit --locked
-uv export --locked --extra dev --format cyclonedx1.5 --output-file home-lab.cdx.json
+uv export --locked --all-extras --all-groups --format cyclonedx1.5 --output-file home-lab.cdx.json
 ```
 
 The audit requires network access. This is separate from the project's

@@ -7,8 +7,12 @@ commit SHA, and the code-scanning workflows ask for no more than they need.
 
 from __future__ import annotations
 
+import json
 import re
+import shlex
+import subprocess
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -17,6 +21,7 @@ WORKFLOWS = sorted([*WORKFLOW_DIR.glob("*.yml"), *WORKFLOW_DIR.glob("*.yaml")])
 STEP_START = re.compile(r"^ {6}- ", re.M)
 USES = re.compile(r"^\s*-?\s*uses:\s*(\S+)", re.M)
 PINNED = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
+SUPPLY_CHAIN = WORKFLOW_DIR / "supply-chain.yml"
 
 
 def test_there_are_workflows() -> None:
@@ -68,3 +73,77 @@ def test_the_workflow_is_documented_as_public_repo_only() -> None:
     root = Path(__file__).resolve().parent.parent
     assert "OpenSSF Scorecard" in (root / "SECURITY.md").read_text()
     assert "public" in (root / "README.md").read_text().lower()
+
+
+def test_sbom_export_includes_every_extra_and_group() -> None:
+    export = next(
+        line.strip().removeprefix("run: ")
+        for line in SUPPLY_CHAIN.read_text().splitlines()
+        if line.strip().startswith("run: uv export ")
+    )
+    assert {"--locked", "--all-extras", "--all-groups"} <= set(shlex.split(export))
+    guide = WORKFLOW_DIR.parent.parent / "docs" / "SUPPLY-CHAIN.md"
+    assert export in guide.read_text().splitlines()
+
+
+@pytest.fixture
+def sbom_validator() -> str:
+    step = next(step for step in _steps(SUPPLY_CHAIN.read_text()) if "id: validate_sbom" in step)
+    return dedent(step.split("run: |\n", 1)[1])
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("complete", ""),
+        ("missing", "missing=[('cryptography', '50.0.2')]"),
+        ("wrong-version", "missing=[('extra-tool', '3.0')]"),
+        ("unexpected", "unexpected=[('unexpected', '1.0')]"),
+        ("wrong-root", "wrong SBOM root"),
+    ],
+)
+def test_sbom_validation_compares_locked_inventory(
+    tmp_path: Path, sbom_validator: str, case: str, error: str,
+) -> None:
+    root = {"name": "home-lab", "version": "0.1.0"}
+    components = [
+        {"name": "cryptography", "version": "50.0.2"},
+        {"name": "mypy", "version": "2.4.0"},
+        {"name": "pytest", "version": "9.1.1"},
+        {"name": "extra-tool", "version": "2.0"},
+        {"name": "extra-tool", "version": "3.0"},
+    ]
+    if case != "complete":
+        components.insert(3, {"name": "ruff", "version": "0.17.0"})
+    lock = 'version = 1\n\n[[package]]\nname = "home-lab"\nversion = "0.1.0"\n'
+    lock += 'source = { editable = "." }\n'
+    for item in components:
+        lock += f'\n[[package]]\nname = "{item["name"]}"\nversion = "{item["version"]}"\n'
+        lock += 'source = { registry = "https://pypi.org/simple" }\n'
+    (tmp_path / "uv.lock").write_text(lock, encoding="utf-8")
+
+    components[-1]["name"] = "Extra_Tool"
+    if case == "missing":
+        components.pop(0)
+    elif case == "wrong-version":
+        components[-1]["version"] = "2.0"
+    elif case == "unexpected":
+        components.append({"name": "unexpected", "version": "1.0"})
+    elif case == "wrong-root":
+        components.append(root)
+        root = components.pop(0)
+    sbom = {
+        "bomFormat": "CycloneDX", "specVersion": "1.5",
+        "metadata": {"component": root}, "components": components,
+    }
+    (tmp_path / "home-lab.cdx.json").write_text(json.dumps(sbom), encoding="utf-8")
+
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", sbom_validator],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+    if error:
+        assert result.returncode != 0
+        assert error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr

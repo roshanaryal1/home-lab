@@ -9,16 +9,15 @@ They are a draft until the owner approves them.
 
 ### Added
 
-- A supply-chain workflow audits all resolved Python dependencies for known
-  advisories and saves a validated CycloneDX v1.5 SBOM as a PR artifact.
-  It does not publish or attest a release (#430).
-
 - A backup also holds the operator's public key and the installed
   `com.homelab.*` service definitions, with a hash each, and its restore check
   writes them into `config/` beside the restored database. Secrets stay out.
   `lab restore --plan MANIFEST` prints the runbook's new steps for putting a
   backup back into service, without running sudo
   ([#339](https://github.com/roshanaryal1/home-lab/issues/339)).
+- A supply-chain workflow audits all resolved Python dependencies for known
+  advisories and saves a validated CycloneDX v1.5 SBOM as a PR artifact.
+  It does not publish or attest a release (#430).
 - `lab update --verify COMMIT [--backup-dir DIR]`: a read-only check after the
   owner's update run. It checks that it runs from the deployed code, that the
   checkout is at `COMMIT` and that the update's backup is from the last 24 hours,

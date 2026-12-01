@@ -33,23 +33,39 @@ jobs:
         if: ${{ always() }}
         # The output format is still in preview in uv. Keep the command in
         # this workflow so a future behaviour change fails visibly.
-        run: uv export --locked --extra dev --format cyclonedx1.5 --output-file home-lab.cdx.json
-      - name: Check exported SBOM structure
+        run: uv export --locked --all-extras --all-groups --format cyclonedx1.5 --output-file home-lab.cdx.json
+      - name: Validate exported SBOM against the lockfile
         id: validate_sbom
         if: ${{ always() && steps.sbom.outcome == 'success' }}
         run: |
           python3 - <<'PY'
           import json
+          import re
+          import tomllib
           from pathlib import Path
+
+          def package_pair(package):
+              name, version = package["name"], package["version"]
+              assert isinstance(name, str) and name, "invalid package name"
+              assert isinstance(version, str) and version, f"invalid version for {name}"
+              return re.sub(r"[-_.]+", "-", name).lower(), version
+
+          packages = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))["package"]
+          root = next(package for package in packages if package["source"].get("editable") == ".")
+          root_pair = package_pair(root)
+          locked = {package_pair(package) for package in packages} - {root_pair}
 
           sbom = json.loads(Path("home-lab.cdx.json").read_text(encoding="utf-8"))
           assert sbom.get("bomFormat") == "CycloneDX", "not a CycloneDX SBOM"
           assert sbom.get("specVersion") == "1.5", "wrong CycloneDX version"
-          components = sbom.get("components")
-          assert isinstance(components, list) and components, "no components in SBOM"
-          assert all(isinstance(item, dict) and item.get("name") for item in components)
-          names = {str(item["name"]).lower() for item in components}
-          assert {"pytest", "ruff", "mypy"} <= names, "dev dependencies missing from SBOM"
+          assert package_pair(sbom["metadata"]["component"]) == root_pair, "wrong SBOM root"
+          components = sbom.get("components", [])
+          assert isinstance(components, list), "invalid SBOM component list"
+          exported = {package_pair(component) for component in components}
+          missing = sorted(locked - exported)
+          unexpected = sorted(exported - locked)
+          if missing or unexpected:
+              raise SystemExit(f"SBOM inventory differs from uv.lock: {missing=}, {unexpected=}")
           print(f"validated CycloneDX SBOM with {len(components)} components")
           PY
       - name: Preserve SBOM for review
