@@ -242,10 +242,11 @@ def _find_approval(queue: TaskQueue, prefix: str, *, decision_only: bool = False
         print("An approval id prefix is 4 to 64 hex characters.", file=sys.stderr)
         return None
     # Denial can proceed even when the stored intent is unreadable.
-    columns = "id, state" if decision_only else "*"
-    rows = queue._conn.execute(
-        f"SELECT {columns} FROM approvals WHERE substr(id, 1, ?) = ?", (len(prefix), prefix)
-    ).fetchall()
+    if decision_only:
+        query = "SELECT id, state FROM approvals WHERE substr(id, 1, ?) = ?"
+    else:
+        query = "SELECT * FROM approvals WHERE substr(id, 1, ?) = ?"
+    rows = queue._conn.execute(query, (len(prefix), prefix)).fetchall()
     if not rows:
         print(f"No approval matching {prefix!r}", file=sys.stderr)
         return None
