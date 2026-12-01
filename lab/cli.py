@@ -35,6 +35,7 @@ Usage:
     python3 -m lab.cli eval run|rerun ...
     python3 -m lab.cli status [--json] [--since-hours N] [--stall-seconds N] [--stalled-minutes N]
     python3 -m lab.cli doctor
+    .venv/bin/python -B -m lab.cli config show [--json]
     python3 -m lab.cli export --to DIR
     python3 -m lab.cli security-audit [--details]
     python3 -m lab.cli backup [--to DIR] [--artifacts DIR] [--keep N] [--alert-config FILE]
@@ -65,11 +66,11 @@ import sys
 import tempfile
 import time
 import unicodedata
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -78,6 +79,7 @@ from lab import (
     alert,
     audit,
     backup,
+    config_view,
     control,
     deadman,
     doctor,
@@ -119,6 +121,14 @@ from lab.skillstore import SkillStore, SkillStoreError
 from lab.vault import Vault
 
 DEFAULT_DB = Path.home() / ".local" / "share" / "home-lab" / "lab.db"
+
+# argparse quotes the word it rejects ("ignored explicit argument 'X'",
+# "unrecognized arguments: X"), and a `lab config` invocation may carry a secret by
+# mistake, as in `lab config show --json="$LAB_SECRET_TOKEN"`. Its argument errors
+# print this fixed text instead, exit 2, and repeat nothing that was typed (#428).
+CONFIG_ARGS_ERROR = ("usage: lab config show [--json]\n"
+                     "lab config: error: arguments not accepted; they are not repeated "
+                     "here, since one may be a secret\n")
 
 # Anything matching these is redacted in `show`, so approving an action
 # never becomes a way to read a credential off the terminal.
@@ -542,10 +552,53 @@ def cmd_memory_budget(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="lab", description="Operate the home lab."
-    )
+class _Parser(argparse.ArgumentParser):
+    """With ``quiet_errors`` set, an argument error prints CONFIG_ARGS_ERROR, never the
+    message argparse built, since that message quotes what was typed (#428)."""
+
+    quiet_errors = False
+
+    def error(self, message: str) -> NoReturn:
+        if self.quiet_errors:
+            self.exit(2, CONFIG_ARGS_ERROR)
+        super().error(message)
+
+
+class _QuietParser(_Parser):
+    # argparse uses the current parser's class when creating its descendants.
+    quiet_errors = True
+
+
+@dataclass(frozen=True)
+class _EnvDefault:
+    """A path option's default, read from the environment only once a command is chosen.
+
+    A ``default=`` is evaluated while the parser is built, which happens for every
+    command, so reading os.environ there read these values even for `lab config show`,
+    which reads names only (#428). Only the chosen command's defaults reach the
+    namespace, and main resolves them there.
+    """
+
+    name: str
+    fallback: str | None = None
+
+    def resolve(self) -> Path | None:
+        if self.fallback is not None:
+            return Path(os.environ.get(self.name, self.fallback))
+        value = os.environ.get(self.name)       # unset and empty both mean no key
+        return Path(value) if value else None
+
+
+def _resolve_env_defaults(args: argparse.Namespace) -> None:
+    for dest, value in list(vars(args).items()):
+        if isinstance(value, _EnvDefault):
+            setattr(args, dest, value.resolve())
+
+
+def build_parser(*, quiet_errors: bool = False) -> argparse.ArgumentParser:
+    """Use fixed errors for config parsers and, if requested, the entire parser tree."""
+    parser_class = _QuietParser if quiet_errors else _Parser
+    parser = parser_class(prog="lab", description="Operate the home lab.")
     parser.add_argument("--version", action="version", version=f"lab {_version()}")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB,
                         help=f"database path (default: {DEFAULT_DB})")
@@ -577,8 +630,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--expires-at", default=None,
                          help="with --signature: the window end `--request` printed")
     approve.add_argument("--operator-pubkey", type=Path,
-                         default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                                  if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                         default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                          help="the key a --signature is checked with")
 
     deny = sub.add_parser("deny", help="refuse an approval")
@@ -677,12 +729,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     mc = sub.add_parser("mcp", help="operator-signed MCP servers: snapshot what to sign, list")
     mc.add_argument("--servers", type=Path,
-                    default=Path(os.environ.get("LAB_MCP_SERVERS", "/etc/homelab/mcp.json")),
+                    default=_EnvDefault("LAB_MCP_SERVERS", "/etc/homelab/mcp.json"),
                     help="the JSON list of server entries "
                          "(default: $LAB_MCP_SERVERS or /etc/homelab/mcp.json)")
     mc.add_argument("--operator-pubkey", type=Path,
-                    default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                             if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                    default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                     help="the key every entry must be signed with "
                          "(default: $LAB_OPERATOR_PUBKEY)")
     mc_sub = mc.add_subparsers(dest="mcp_command", required=True)
@@ -701,13 +752,11 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("repo", help="operator-signed repository sources and where each "
                                      "acquired repository came from (ADR 0008)")
     rp.add_argument("--sources", type=Path,
-                    default=Path(os.environ.get("LAB_REPO_SOURCES",
-                                                "/etc/homelab/sources.json")),
+                    default=_EnvDefault("LAB_REPO_SOURCES", "/etc/homelab/sources.json"),
                     help="the JSON list of source entries "
                          "(default: $LAB_REPO_SOURCES or /etc/homelab/sources.json)")
     rp.add_argument("--operator-pubkey", type=Path,
-                    default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                             if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                    default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                     help="the key every entry must be signed with "
                          "(default: $LAB_OPERATOR_PUBKEY)")
     rp_sub = rp.add_subparsers(dest="repo_command", required=True)
@@ -822,6 +871,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="with --alert-config, also send one short alert when every check "
                      "passes, so a result arrives every morning")
     sub.add_parser("doctor", help="read-only health check: exit 1 if any check fails")
+    cfg = sub.add_parser("config", help="inspect configuration presence, never values")
+    cfg.quiet_errors = True
+    cfg_sub = cfg.add_subparsers(dest="config_command", required=True, parser_class=_QuietParser)
+    cfg_show = cfg_sub.add_parser("show", help="show set/unset for documented settings")
+    cfg_show.add_argument("--json", action="store_true", help="output statuses as JSON")
     inj = sub.add_parser("injection-suite", help="run the public injection suite (#368) in "
                          "throwaway labs; exit 1 if any attack succeeds")
     inj.add_argument("--version", default=None, help="suite version (default: the latest)")
@@ -933,8 +987,7 @@ def build_parser() -> argparse.ArgumentParser:
     ctl.add_argument("--signature", default=None,
                      help="a resume signature made by `operator sign-resume`")
     ctl.add_argument("--operator-pubkey", type=Path,
-                     default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                              if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                     default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                      help="the key a --signature is checked with (default: the deployed key, "
                           "or $LAB_OPERATOR_PUBKEY)")
 
@@ -1333,6 +1386,17 @@ def cmd_injection_suite(args: argparse.Namespace) -> int:
         for line in injection_suite.format_report(report).splitlines():
             print(_escape(line))
     return 0 if report.passed else 1
+
+
+def cmd_config_show(args: argparse.Namespace) -> int:
+    """Read only the process environment, not the database or any secret values."""
+    settings = config_view.snapshot(os.environ)
+    if args.json:
+        print(json.dumps(settings, indent=2, sort_keys=True))
+    else:
+        for key, status in settings.items():
+            print(f"{key}: {status}")
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -2418,6 +2482,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return cmd_selftest(args)
     if args.command == "doctor":
         return cmd_doctor(args)
+    if args.command == "config":
+        return cmd_config_show(args)
     if args.command == "injection-suite":
         return cmd_injection_suite(args)
     if args.command == "security-audit":
@@ -2464,7 +2530,11 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    words = sys.argv[1:] if argv is None else argv
+    # A misplaced option can make argparse choose a different command, as in
+    # `lab --db config show`. Use fixed errors across the tree if `config` appears.
+    args = build_parser(quiet_errors="config" in words).parse_args(words)
+    _resolve_env_defaults(args)
     try:
         return _dispatch(args)
     except (sqlite3.DatabaseError, MigrationError, OSError) as exc:

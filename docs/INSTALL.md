@@ -381,6 +381,29 @@ rm -rf "$HOME/.cache/huggingface/hub/models--mlx-community--Qwen3-Coder-30B-A3B-
 For the small model the folder is `models--mlx-community--Qwen3-4B-Instruct-2507-4bit`.
 Last, delete your clone, the folder `REPO` names.
 
+## Inspect which settings this shell has
+
+`lab config show` reports whether each documented `LAB_*` setting is
+`set` or `unset` in the current process environment, without revealing any
+value. Even an empty value counts as `set`, since an explicitly empty setting
+may be rejected by the runtime. The `LAB_SECRET_*` group is shown once,
+without secret names. For a machine-readable version, use `lab config show --json`:
+
+```sh
+cd "$REPO"
+.venv/bin/python -B -m lab.cli config show
+.venv/bin/python -B -m lab.cli config show --json
+```
+
+Run it with the interpreter that `uv sync` installed, as above, not with
+`uv run`, which can create or update `.venv` before the command starts. `-B`
+stops Python writing bytecode caches. Invoked this way, the command works
+without a database and changes nothing. A mistyped invocation exits 2 with a
+fixed error that does not repeat what was typed, in case a word was a secret.
+It does not read Keychain entries, check whether a setting is valid, check
+permissions, or show what a launchd daemon has in its own environment. Use
+`lab doctor` and `lab security-audit` for health and security checks.
+
 ## Troubleshooting
 
 ### The prerequisite check fails
