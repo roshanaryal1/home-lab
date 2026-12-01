@@ -73,15 +73,19 @@ def test_type_is_software_or_dataset() -> None:
 
 def _check_release_status(data: dict[str, object], changelog: str) -> None:
     version = str(data["version"])
-    releases = re.findall(
-        rf"^## \[{re.escape(version)}\] - (unreleased|\d{{4}}-\d{{2}}-\d{{2}})$",
+    headings = re.findall(
+        rf"^ {{0,3}}##[ \t]+\[{re.escape(version)}\]([^\r\n]*)",
         changelog,
         flags=re.MULTILINE,
     )
-    assert len(releases) == 1, (
-        f"CHANGELOG.md needs exactly one status for version {version}: {releases}"
+    assert len(headings) == 1, (
+        f"CHANGELOG.md needs exactly one heading for version {version}: {headings}"
     )
-    heading_date = releases[0]
+    status = re.fullmatch(r" - (unreleased|[0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*", headings[0])
+    assert status, (
+        f"CHANGELOG.md has an invalid release status for version {version}: {headings[0]!r}"
+    )
+    heading_date = status.group(1)
     if heading_date == "unreleased":
         assert "date-released" not in data, "an unpublished version cannot claim a release date"
     else:
@@ -98,7 +102,7 @@ def test_citation_release_status_matches_changelog() -> None:
 def test_released_version_uses_its_actual_release_date() -> None:
     _check_release_status(
         {"version": "1.2.3", "date-released": "2026-10-24"},
-        "## [Unreleased]\n\n## [1.2.3] - 2026-10-24\n",
+        "## [Unreleased]\n\n## [1.2.3] - 2026-10-24 \n## [1.2.30] - unreleased\n",
     )
 
 
@@ -118,12 +122,21 @@ def test_published_date_must_match_changelog() -> None:
         )
 
 
-def test_duplicate_or_conflicting_release_headings_are_refused() -> None:
+@pytest.mark.parametrize(
+    "duplicate",
+    ["## [1.2.3] - 2026-10-24", "## [1.2.3] - 2026-10-24 ", "## [1.2.3]"],
+)
+def test_duplicate_or_conflicting_release_headings_are_refused(duplicate: str) -> None:
     with pytest.raises(AssertionError, match="exactly one"):
         _check_release_status(
-            {"version": "1.2.3", "date-released": "2026-10-24"},
-            "## [1.2.3] - 2026-10-24\n## [1.2.3] - unreleased\n",
+            {"version": "1.2.3"},
+            f"## [1.2.3] - unreleased\n{duplicate}\n",
         )
+
+
+def test_version_heading_needs_a_valid_release_status() -> None:
+    with pytest.raises(AssertionError, match="invalid release status"):
+        _check_release_status({"version": "1.2.3"}, "## [1.2.3] - forthcoming\n")
 
 
 def test_version_and_license_match_the_package() -> None:
