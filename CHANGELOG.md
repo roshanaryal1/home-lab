@@ -13,6 +13,10 @@ They are a draft until the owner approves them.
   checks, recovery boundaries and a standard fresh-Mac validation record.
   These docs do not claim a new hardware test passed (#435).
 
+- Reproducible SVG of H1's registered and H1b's exploratory result,
+  generated from SHA-256-pinned run records; it changes no registered
+  outcome or frozen data (#321).
+
 - A backup also holds the operator's public key and the installed
   `com.homelab.*` service definitions, with a hash each, and its restore check
   writes them into `config/` beside the restored database. Secrets stay out.
