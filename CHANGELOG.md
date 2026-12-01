@@ -9,6 +9,14 @@ They are a draft until the owner approves them.
 
 ### Added
 
+- `lab config show [--json]`: a read-only, fixed-allowlist view of whether
+  documented environment settings are set. It prints no raw values and groups
+  secret variables without revealing their names. It works without a queue
+  database and does not query Keychain or other processes. A malformed
+  `lab config` invocation exits 2 with a fixed error that repeats none of its
+  arguments, and building the parser no longer reads the environment values
+  other commands use as defaults (#428).
+
 - Reproducible SVG of H1's registered and H1b's exploratory result,
   generated from SHA-256-pinned run records; it changes no registered
   outcome or frozen data (#321).
