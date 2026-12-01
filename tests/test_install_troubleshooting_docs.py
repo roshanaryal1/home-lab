@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -110,7 +112,32 @@ def _commands(page: Path) -> list[str]:
     for block in FENCED_BLOCK_RE.findall(text):
         commands += block.replace("\\\n", " ").splitlines()
     commands += INLINE_CODE_RE.findall(FENCED_BLOCK_RE.sub("", text))
-    return [" ".join(command.split()) for command in commands]
+    return [command.strip() for command in commands]
+
+
+def _unscoped_deployed_python(line: str) -> list[list[str]]:
+    """Inspect each simple command in the guide's shell examples separately."""
+    if DEPLOYED_PYTHON not in line:
+        return []
+    separators = ";&|()"
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=separators)
+    lexer.whitespace_split = True
+    unscoped = []
+    command: list[str] = []
+    for token in [*lexer, ";"]:
+        if token and all(char in separators for char in token):
+            if DEPLOYED_PYTHON in command:
+                prefix = command[:command.index(DEPLOYED_PYTHON)]
+                assignments = prefix[4:]
+                if prefix != ["sudo", "-u", "lab"] and not (
+                    prefix[:4] == ["sudo", "-u", "lab", "/usr/bin/env"]
+                    and all(re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", arg) for arg in assignments)
+                ):
+                    unscoped.append(command)
+            command = []
+        else:
+            command.append(token)
+    return unscoped
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
@@ -198,9 +225,20 @@ def test_troubleshooting_covers_every_doctor_failure_area() -> None:
 def test_troubleshooting_runs_the_deployed_build_only_as_lab() -> None:
     """As the owner, code the lab account may have changed could read operator.key."""
     for command in _commands(TROUBLESHOOTING):
-        start = command.find(DEPLOYED_PYTHON + " ")
-        if start != -1:
-            assert "sudo -u lab " in command[:start], command
+        assert not _unscoped_deployed_python(command), command
+
+
+@pytest.mark.parametrize(("line", "unsafe"), [
+    (f'{DEPLOYED_PYTHON} -V', True),
+    (f'sudo "{DEPLOYED_PYTHON}" -V', True),
+    (f"sudo -u root '{DEPLOYED_PYTHON}' -V", True),
+    (f'sudo -u lab "{DEPLOYED_PYTHON}" -V; "{DEPLOYED_PYTHON}" -V', True),
+    (f'echo sudo -u lab && "{DEPLOYED_PYTHON}" -V', True),
+    (f'sudo -u lab "{DEPLOYED_PYTHON}" -V || sudo -u lab "{DEPLOYED_PYTHON}" -V', False),
+    (f'sudo -u lab /usr/bin/env LAB_MODEL_NAME="Model ID" "{DEPLOYED_PYTHON}" -V', False),
+])
+def test_deployed_python_guard_checks_each_command(line: str, unsafe: bool) -> None:
+    assert bool(_unscoped_deployed_python(line)) is unsafe
 
 
 def test_troubleshooting_diagnosis_never_resyncs_or_hides_errors() -> None:
@@ -209,8 +247,111 @@ def test_troubleshooting_diagnosis_never_resyncs_or_hides_errors() -> None:
     assert not [c for c in commands if re.match(r"uv run \S", c)]
     # A setting that cannot be read must stop the diagnosis, not become an empty value.
     assert not [c for c in commands if "plutil" in c and "2>/dev/null" in c]
-    # Each job that talks to the model is diagnosed with its own settings.
-    assert {"lab_diagnose supervisor", "lab_diagnose tick"} <= set(commands)
+    diagnosis, _ = TROUBLESHOOTING.read_text(encoding="utf-8").split("\n## Service recovery\n")
+    assert not re.search(r"launchctl (?:bootout|bootstrap|kickstart)\b", diagnosis)
+
+
+def test_checkout_diagnosis_skips_bytecode_writes() -> None:
+    checkout, *_ = FENCED_BLOCK_RE.findall(TROUBLESHOOTING.read_text(encoding="utf-8"))
+    assert checkout.count('"$PY" -I -B -m lab.cli ') == 3
+
+
+def test_troubleshooting_reads_daemon_logs_as_lab() -> None:
+    commands = _commands(TROUBLESHOOTING)
+    assert "sudo -u lab /usr/bin/tail -n 20 /var/log/homelab/supervisor.err" in commands
+    assert (
+        "sudo -u lab /usr/bin/tail -n 20 /var/log/homelab/selftest.log "
+        "/var/log/homelab/selftest.err" in commands
+    )
+    install = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
+    _, supervisor, _ = re.split(r"### The supervisor refuses to start|### The model does not fit",
+                                install)
+    assert "TROUBLESHOOTING.md#interpret-common-checks" in supervisor
+
+
+TICK_DIAGNOSTICS = ["tick doctor", "tick security-audit"]
+BOTH_DIAGNOSTICS = ["supervisor doctor", "supervisor security-audit", *TICK_DIAGNOSTICS]
+
+
+@pytest.mark.parametrize(("scenario", "status", "calls"), [
+    ("ok", 0, BOTH_DIAGNOSTICS),
+    ("doctor fails", 1, BOTH_DIAGNOSTICS),
+    ("audit fails", 1, BOTH_DIAGNOSTICS),
+    ("wrong key", 1, TICK_DIAGNOSTICS),
+    ("key with newline", 1, TICK_DIAGNOSTICS),
+    ("bad revision", 1, TICK_DIAGNOSTICS),
+    ("uppercase revision", 1, TICK_DIAGNOSTICS),
+    ("missing revision", 1, TICK_DIAGNOSTICS),
+    ("blank model name", 1, TICK_DIAGNOSTICS),
+    ("blank backup directory", 1, []),
+    ("lint fails", 1, []),
+])
+def test_deployed_diagnostics_preserve_settings_and_failures(
+    scenario: str, status: int, calls: list[str],
+) -> None:
+    text = TROUBLESHOOTING.read_text(encoding="utf-8")
+    block, = [block for block in FENCED_BLOCK_RE.findall(text) if "lab_setting()" in block]
+    # Run the pasted shell with local stubs. Neither stub executes a real command.
+    stubs = r'''
+scenario=$1
+plutil() {
+  if [ "$1" = -lint ]; then
+    [ "$scenario" != 'lint fails' ]
+    return
+  fi
+  [ "$3 $4 $5 $6 $7 $8" = 'raw -expect string -n -o -' ] || return 9
+  case "$9" in
+    *.supervisor.plist) job=supervisor ;;
+    *.tick.plist) job=tick ;;
+    *.backup.plist) job=backup ;;
+    *) return 9 ;;
+  esac
+  case "$scenario:$job:$2" in
+    'wrong key:supervisor:EnvironmentVariables.LAB_OPERATOR_PUBKEY')
+      printf %s /etc/other.pub; return ;;
+    'key with newline:supervisor:EnvironmentVariables.LAB_OPERATOR_PUBKEY')
+      printf '/etc/homelab/operator.pub\n'; return ;;
+    'bad revision:supervisor:EnvironmentVariables.LAB_MODEL_REVISION')
+      printf %s x123456789abcdef0123456789abcdef01234567; return ;;
+    'uppercase revision:supervisor:EnvironmentVariables.LAB_MODEL_REVISION')
+      printf %s 0123456789ABCDEF0123456789abcdef01234567; return ;;
+    'missing revision:supervisor:EnvironmentVariables.LAB_MODEL_REVISION') return 1 ;;
+    'blank model name:supervisor:EnvironmentVariables.LAB_MODEL_NAME') printf ' \t\n'; return ;;
+    'blank backup directory:backup:EnvironmentVariables.LAB_BACKUP_DIR') printf ' \t\n'; return ;;
+  esac
+  case "$2" in
+    EnvironmentVariables.LAB_OPERATOR_PUBKEY) printf %s /etc/homelab/operator.pub ;;
+    EnvironmentVariables.LAB_MODEL_URL) printf %s http://127.0.0.1:8080/v1 ;;
+    EnvironmentVariables.LAB_MODEL_NAME) printf %s "Model ID for $job" ;;
+    EnvironmentVariables.LAB_MODEL_REVISION) printf %s 0123456789abcdef0123456789abcdef01234567 ;;
+    EnvironmentVariables.LAB_BACKUP_DIR) printf %s '/Volumes/My Backup Disk/home lab' ;;
+    *) return 9 ;;
+  esac
+}
+sudo() {
+  [ "$1 $2 $3" = '-u lab /usr/bin/env' ] || return 9
+  shift 3
+  job= command= backup= model= revision=
+  for arg do
+    case "$arg" in
+      'LAB_MODEL_NAME=Model ID for supervisor') job=supervisor; model=ok ;;
+      'LAB_MODEL_NAME=Model ID for tick') job=tick; model=ok ;;
+      'LAB_MODEL_REVISION=0123456789abcdef0123456789abcdef01234567') revision=ok ;;
+      'LAB_BACKUP_DIR=/Volumes/My Backup Disk/home lab') backup=ok ;;
+      doctor|security-audit) command=$arg ;;
+    esac
+  done
+  echo "ran $job $command"
+  [ "$model:$revision:$backup" = ok:ok:ok ] || return 9
+  case "$job:$scenario:$command" in
+    'supervisor:doctor fails:doctor'|'supervisor:audit fails:security-audit') return 1 ;;
+  esac
+}
+'''
+    result = subprocess.run(["/bin/sh", "-c", stubs + block, "diagnose", scenario],
+                            capture_output=True, text=True, check=False)
+    assert [line[4:] for line in result.stdout.splitlines() if line.startswith("ran ")] == calls
+    assert result.returncode == status, result.stdout + result.stderr
 
 
 def test_fresh_account_template_remains_unexecuted_until_measured() -> None:

@@ -404,9 +404,9 @@ reproducible installation.
 
 ### The supervisor refuses to start
 
-Read `/var/log/homelab/supervisor.err` (with `sudo`) and confirm that
-`LAB_OPERATOR_PUBKEY` points to the installed public key. A missing operator
-public key is a fail-closed condition for task execution.
+Use the supervisor row in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#interpret-common-checks)
+to read the error log as `lab` and check the configured and loaded public-key
+paths. A missing operator public key blocks task execution.
 
 ### The model does not fit
 

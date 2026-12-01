@@ -28,9 +28,9 @@ diagnosing. `REPO` is your clone, as in INSTALL.md section 2.
 ```sh
 PY="$REPO/.venv/bin/python"
 if [ -x "$PY" ]; then
-  "$PY" -I -m lab.cli --version
-  LAB_OPERATOR_PUBKEY="$HOME/.lab-operator/operator.pub" "$PY" -I -m lab.cli doctor
-  LAB_OPERATOR_PUBKEY=/etc/homelab/operator.pub "$PY" -I -m lab.cli security-audit
+  "$PY" -I -B -m lab.cli --version
+  LAB_OPERATOR_PUBKEY="$HOME/.lab-operator/operator.pub" "$PY" -I -B -m lab.cli doctor
+  LAB_OPERATOR_PUBKEY=/etc/homelab/operator.pub "$PY" -I -B -m lab.cli security-audit
 else
   echo "STOP: no environment at $PY; finish INSTALL.md section 3 first"
 fi
@@ -62,14 +62,25 @@ installation has got:
 | Running (runbook step 5 on) | Every finding is `ok`, and `data` is skipped. | Every finding is `ok`, and `private_key` is skipped. The #404 note applies here too. |
 
 Treat a `FAIL` as expected only after checking what it names. Run the audit
-again with `--details` (in your own Terminal only: it prints paths) and check
-each path under the `FAIL` with `ls -ld PATH`, or, for `/var/homelab/lab.db`,
-with `sudo -u lab /bin/ls -ld /var/homelab/lab.db`. The `FAIL` is expected only
-if the table names that path for your stage and `ls` says `No such file or
-directory`. Two expected failures name no missing path: `services` names none
-when there is no `com.homelab` plist at all, and before setup `private_key`
-names your key, which exists. A `FAIL` for a path that exists, or one the table
-does not name, is an ownership or mode problem: see the permissions row below.
+again with `--details` in your own Terminal because it prints paths. Check
+each path with `ls -ld PATH` as the operator. Before setup, check the parent
+with `ls -ld /var/homelab`. If that reports `No such file or directory`, it
+accounts for both paths named by `data` because the `lab` account and the
+directory have yet to be created. Once setup has closed the directory, check
+an individual database finding with `sudo -u lab /bin/ls -ld /var/homelab/lab.db`.
+Treat missing paths as expected only at the stage named in the table. The
+pathless `services` failure before setup requires confirming that there are
+no `com.homelab` plists in `/Library/LaunchDaemons`.
+
+Before setup, dismiss a `private_key` failure only if `/var/homelab` is absent
+and you have checked the key itself. Run `/bin/ls -lde "$HOME/.lab-operator/operator.key"`
+and compare the owner with `id -un`. Require a regular file owned by the
+operator, with no group or other mode bits and no ACL granting access to
+anyone else. A normal listing starts with `-rw-------`. Stop setup if the
+file is a symlink, the owner or permissions are wrong, or you cannot establish
+that the key is private. Treat possible exposure as a security finding and
+follow [SECURITY.md](../SECURITY.md). Investigate other unexpected findings
+using the permissions row below.
 
 ### On the deployed Mac
 
@@ -86,7 +97,7 @@ yourself. It reads the owners and modes under `/opt/homelab` and
 yours, so the lab account cannot have changed it. Go on only when `deploy` and
 `services` both say `ok`. If either fails, the code or a service definition may
 have been writable by an account other than root, so stop. Do not run
-`/opt/homelab/.venv/bin/python` as yourself or as root: code that `lab` could
+the interpreter in the deployed virtual environment as yourself or as root: code that `lab` could
 change would then run with access to your files, `operator.key` included.
 Python's `-I` does not prevent that. It keeps your environment and the current
 folder out of the interpreter; it does not check what is installed. Look at the
@@ -95,10 +106,9 @@ reported paths with `--details` and `ls -ld`:
 - `deploy` names a path owned by you, with no group or other write bit: that is
   what the ownership block of the
   [update runbook](../ops/runbook-lab-account-and-daemons.md#updating-the-deployed-code)
-  leaves when it stops half way. Finish that block.
+  leaves when it stops half way. Record the path and see [Service recovery](#service-recovery).
 - `services` names a definition owned by you, with no group or other write bit:
-  reinstall it root-owned, redo its settings and reload it, as the update
-  runbook says for a changed definition.
+  record the definition and see [Service recovery](#service-recovery).
 - Anything owned by `lab`, or writable by a group or others: the lab account
   may have changed what it runs. Leave it as it is, so the evidence stays, and
   report it as [SECURITY.md](../SECURITY.md) says. Giving it back to root would
@@ -109,72 +119,101 @@ runs it anyway, gives it nothing new.
 
 **2. Read each service's settings, and stop at any that cannot be read.**
 
+The block lints the installed definitions, then diagnoses the supervisor and
+the loop (`tick`) with their own settings. Both jobs use the local model. The
+backup directory comes from the backup job's definition.
+
 ```sh
+(
 P=/Library/LaunchDaemons
-plutil -lint "$P/com.homelab.supervisor.plist" "$P/com.homelab.tick.plist" "$P/com.homelab.backup.plist"
-```
+plutil -lint "$P/com.homelab.supervisor.plist" "$P/com.homelab.tick.plist" \
+  "$P/com.homelab.backup.plist" || exit 1
 
-Each line must end in `OK`. If one does not, that definition is missing or
-cannot be parsed, so what its job runs with is unknown. That is the finding:
-reinstall it from `/opt/homelab/ops/launchd` and redo its settings as the
-update runbook says for a changed definition, rather than diagnosing around it.
-
-Then run the diagnosis once with the supervisor's settings and once with the
-loop's (`tick`). Both send requests to the local model, and each definition is
-edited on its own, so one passing says nothing about the other:
-
-```sh
 lab_setting() {
-  v=$(plutil -extract "EnvironmentVariables.$1" raw -expect string -o - "$P/com.homelab.$2.plist") && [ -n "$v" ] && printf '%s\n' "$v" \
-    || { echo "STOP: com.homelab.$2 has no usable $1; see runbook step 4" >&2; return 1; }
+  # Keep trailing whitespace too, so exact paths and revisions compare correctly.
+  if value=$(plutil -extract "EnvironmentVariables.$1" raw -expect string -n -o - "$P/com.homelab.$2.plist" && printf '.'); then
+    value=${value%.}
+    case "$value" in
+      *[![:space:]]*) return 0 ;;
+    esac
+  fi
+  printf 'STOP: com.homelab.%s has no usable %s\n' "$2" "$1" >&2
+  return 1
 }
-lab_diagnose() {
-  KEY=$(lab_setting LAB_OPERATOR_PUBKEY "$1") && URL=$(lab_setting LAB_MODEL_URL "$1") \
-    && NAME=$(lab_setting LAB_MODEL_NAME "$1") && BDIR=$(lab_setting LAB_BACKUP_DIR backup) || return 1
+lab_diagnose() (
+  lab_setting LAB_OPERATOR_PUBKEY "$1" || return 1
+  KEY=$value
+  if [ "$KEY" != /etc/homelab/operator.pub ]; then
+    printf 'STOP: com.homelab.%s must select /etc/homelab/operator.pub\n' "$1" >&2
+    return 1
+  fi
+  lab_setting LAB_MODEL_URL "$1" || return 1
+  URL=$value
+  lab_setting LAB_MODEL_NAME "$1" || return 1
+  NAME=$value
+  lab_setting LAB_MODEL_REVISION "$1" || return 1
+  REV=$value
+  case "$REV" in
+    *[!0123456789abcdef]*) REV= ;;
+  esac
+  if [ "${#REV}" -ne 40 ] && [ "${#REV}" -ne 64 ]; then
+    printf 'STOP: com.homelab.%s needs a full 40- or 64-digit lowercase hex model revision\n' "$1" >&2
+    return 1
+  fi
   echo "== with the settings of com.homelab.$1"
+  result=0
   sudo -u lab /usr/bin/env LAB_OPERATOR_PUBKEY="$KEY" LAB_MODEL_URL="$URL" LAB_MODEL_NAME="$NAME" \
-    LAB_BACKUP_DIR="$BDIR" /opt/homelab/.venv/bin/python -I -m lab.cli --db /var/homelab/lab.db doctor
-  sudo -u lab /usr/bin/env LAB_OPERATOR_PUBKEY="$KEY" LAB_MODEL_URL="$URL" \
-    /opt/homelab/.venv/bin/python -I -m lab.cli security-audit
-}
-lab_diagnose supervisor
-lab_diagnose tick
+    LAB_MODEL_REVISION="$REV" LAB_BACKUP_DIR="$BDIR" \
+    /opt/homelab/.venv/bin/python -I -B -m lab.cli --db /var/homelab/lab.db doctor || result=1
+  sudo -u lab /usr/bin/env LAB_OPERATOR_PUBKEY="$KEY" LAB_MODEL_URL="$URL" LAB_MODEL_NAME="$NAME" \
+    LAB_MODEL_REVISION="$REV" LAB_BACKUP_DIR="$BDIR" \
+    /opt/homelab/.venv/bin/python -I -B -m lab.cli security-audit || result=1
+  return "$result"
+)
+
+lab_setting LAB_BACKUP_DIR backup || exit 1
+BDIR=$value
+failed=0
+lab_diagnose supervisor || failed=1
+lab_diagnose tick || failed=1
+exit "$failed"
+)
 ```
 
 `sudo` starts the command in a fresh environment (`env_reset`, `man sudoers`),
-so the settings are passed through `/usr/bin/env`. A `STOP` line means that
-job's definition lacks a setting runbook step 4 gives it, and the diagnosis
-for that job does not run. Do not run it with an empty value instead: `doctor`
-would print `ok model: not configured` or `ok backup: not configured`, and
-`security-audit` would print `loopback: ok`, for a setting it never saw. Redo
-that file's part of
-[runbook step 4](../ops/runbook-lab-account-and-daemons.md#step-4-settings-the-service-files-need-sudo),
-then reload the job as in step 3 below. With no backup disk yet, the backup
-folder is still `PASTE_BACKUP_DIR` (INSTALL.md section 6 lets you skip it), so
-`backup` fails with `still the placeholder`: that is a true result.
-
-In each pair of runs, the lines that depend on the job are doctor's `model` and
-the audit's `public_key` and `loopback`. The others repeat.
+so the settings are passed through `/usr/bin/env`. Record any lint failure or
+`STOP` line. Missing, non-string or whitespace-only settings prevent the
+affected diagnosis. The block runs both checks for every job with usable
+settings and returns nonzero if either job or either check fails. With no
+backup disk yet the folder can still be `PASTE_BACKUP_DIR`, as allowed in
+INSTALL.md section 6. The `backup` check correctly reports `still the placeholder`.
 
 **3. Compare with what launchd has loaded.** The values above come from the
-files. launchd keeps the definition a job had when it was bootstrapped: editing
-the file does not change a loaded job, and `launchctl kickstart` starts the
-loaded definition again, so it does not apply an edit either. Read what the two
-jobs actually run with in the `environment = {` block of:
+files. launchd keeps the job definition it loaded at bootstrap. Read the
+loaded jobs' environment locally:
 
 ```sh
 sudo launchctl print system/com.homelab.supervisor
 sudo launchctl print system/com.homelab.tick
+sudo launchctl print system/com.homelab.backup
 ```
 
-That output is for reading only: Apple's `man launchctl` says it is not an API
-and may change. If a value there differs from the file, or after you correct a
-file, reload that job as the runbook does. Check first that the queue is idle,
-because stopping the supervisor interrupts its work:
-`sudo -u lab /opt/homelab/.venv/bin/python -m lab.cli --db /var/homelab/lab.db status | head -3`.
-Then run `sudo launchctl bootout system/com.homelab.NAME` and
-`sudo launchctl bootstrap system /Library/LaunchDaemons/com.homelab.NAME.plist`,
-read `print` again and repeat step 2.
+Inspect the output by hand because Apple may change its format (`man launchctl`).
+Use `plutil -p` to read the corresponding installed definition. For supervisor
+and tick, compare `LAB_MODEL_URL`, `LAB_MODEL_NAME`, `LAB_MODEL_REVISION` and
+`LAB_OPERATOR_PUBKEY` separately for each job. Require the installed and loaded
+key paths both to equal `/etc/homelab/operator.pub`. Doctor prefers that file
+when it exists, and the audit checks ownership and mode, so a green pair of
+checks can miss a job pointing at a different key. Require each installed and
+loaded model revision to match `MODEL_REV` from
+[INSTALL.md section 2](INSTALL.md#2-choose-your-local-variables).
+Doctor's `/models` request checks the model ID and cannot verify the revision.
+For backup, compare the loaded `LAB_BACKUP_DIR` with its installed value before
+using doctor's backup result to judge the scheduled job.
+
+Record any mismatch, absent job, or value you cannot verify as a finding.
+Diagnosis ends with those findings. See [Service recovery](#service-recovery)
+for an already loaded job whose settings need correcting.
 
 ### Reading the results
 
@@ -221,18 +260,82 @@ deployment [STATUS.md](STATUS.md) records (#416).
 |---|---|---|
 | `FAIL database`: missing, unreadable or schema mismatch | Confirm which `--db` path, account and interpreter you used. In a checkout before the first run, `no database at` is expected (see Start here). On the deployed Mac, `cannot read ... as a lab database` from the owner account is expected: run it as `lab`, as in Start here. | A missing DB is not repaired by touching a file. If the deployed build says the schema is behind, do not follow its hint to run `lab tasks`: opening the database migrates it, and a migration can be undone only from a backup. Follow the [update runbook](../ops/runbook-lab-account-and-daemons.md#updating-the-deployed-code), which takes a backup, stops the jobs that write the database, and then runs `sudo -u lab /opt/homelab/.venv/bin/python -m lab.cli --db /var/homelab/lab.db migrate --check`. That tries the new migrations on its own private copy and leaves the database unchanged. A newer schema needs the build that wrote it. |
 | `FAIL operator_key` | Check that the public key exists at the configured path and cannot be written by other accounts. | Follow [INSTALL.md](INSTALL.md), sections 4 and 5. Never give `operator.key` to the `lab` account or disable signature enforcement. |
-| `FAIL model` | Note which job's settings the failing run used (step 2 runs one per job). Check the server window and its loopback `GET /models` response. `doctor` checks the configured model ID against that list. | Start the locally pinned model in [INSTALL.md](INSTALL.md), section 8, and correct `LAB_MODEL_NAME` in that job's definition (runbook step 4 reads it from the server), then reload the job as in step 3. Do not change the listener to `0.0.0.0`. |
+| `FAIL model` | Note which job's settings the failing run used (step 2 runs one per job). Check the server window and its loopback `GET /models` response. `doctor` checks the configured model ID against that list. | See the locally pinned model in [INSTALL.md](INSTALL.md), section 8. Record any incorrect `LAB_MODEL_NAME` or `LAB_MODEL_REVISION` for [Service recovery](#service-recovery). Keep the listener on loopback. |
 | `FAIL disk` | Check available space on the database volume. Doctor's minimum is 5 GB. | Free space without deleting lab state. The install guide asks for more free space initially because model weights also use disk. |
-| `FAIL backup` | Confirm `LAB_BACKUP_DIR` in the backup job's definition is an absolute directory with a recent manifest. Doctor flags backups older than 36 hours. `still the placeholder` means the backup folder block of runbook step 4 was skipped, which INSTALL.md section 6 allows until there is a backup disk. | Check [INSTALL.md](INSTALL.md), section 9, and the backup launcher [runbook](../ops/runbook-lab-account-and-daemons.md#moving-the-backups-full-disk-access-to-its-launcher-287-once). A normal Terminal command may lack the launcher's Full Disk Access. Do not broadly grant Full Disk Access to the shared Python interpreter. |
-| `FAIL selftest` | Read what the scheduled run reported, which runs nothing: `sudo tail -n 20 /var/log/homelab/selftest.log /var/log/homelab/selftest.err`. Until the first 03:17 run, doctor says `no selftest has been recorded yet`. | To run it again, start the scheduled job itself, as a separate step from reading its log: `sudo launchctl kickstart system/com.homelab.selftest`. It runs as `com.homelab.selftest.plist` defines it (`plutil -p` shows it): as `lab`, with `/opt/homelab/.venv/bin/python`, `--db /var/homelab/lab.db` and its alert settings. It is not read-only: it adds its result to the database's event log and sends it through the alert channel. A bare `lab selftest` is a different run, because its default database is not `/var/homelab/lab.db`. Read the log again afterwards, and see [INSTALL.md](INSTALL.md), section 7, and the runbook. |
+| `FAIL backup` | Compare the installed and loaded `LAB_BACKUP_DIR` as in step 3. The destination should be an absolute directory with a recent manifest. Doctor flags backups older than 36 hours. `still the placeholder` means the backup folder block of runbook step 4 was skipped, which INSTALL.md section 6 allows until there is a backup disk. | Record any mismatch or missing manifest for the operator's backup maintenance. For a removable volume, check the Full Disk Access entry for `/opt/homelab-backup/lab-backup` in System Settings. A normal Terminal command may lack the launcher's access. Keep Full Disk Access scoped to the launcher. |
+| `FAIL selftest` | Check both paths with `sudo -u lab /bin/ls -ld /var/log/homelab/selftest.log /var/log/homelab/selftest.err`. If both are regular files, read them with `sudo -u lab /usr/bin/tail -n 20 /var/log/homelab/selftest.log /var/log/homelab/selftest.err`. Record access errors and any symlink or other file type as findings. Keep the reader as `lab`. Until the first 03:17 run, doctor says `no selftest has been recorded yet`. | See the scheduled selftest procedure in [Service recovery](#rerun-the-scheduled-selftest). |
 | `FAIL audit_chain` | Read the whole line. `cannot read the audit log` means the chain was not read at all, for example because there is no database at that path: resolve the `database` line first (which `--db`, which account, whether the file exists). Only `the audit chain breaks at event N` is a chain that was read and failed verification. | For a break at event N, preserve the failing database and do not attempt to rewrite history. Refer to [backup restoration](../ops/runbook-lab-account-and-daemons.md#putting-a-backup-back-into-service) and [incident records](INCIDENTS.md) before recovery. Never restore over a database whose chain was only unreadable. |
-| doctor `FAIL services` or `skip services` | A skip means `launchctl` could not inspect a job: check it with `sudo launchctl print system/com.homelab.NAME`. For a FAIL, read the labels after `not loaded:`. Before runbook step 5 every job is listed. After it, two can be listed on a correct install, because setup installs every definition: `com.homelab.chat`, which stays unloaded until the pairing step in [ops/mac-mini-setup.md](../ops/mac-mini-setup.md#23-chat-through-the-broker-and-retiring-the-raw-shell-bot-239) section 23, and `com.homelab.weekly-eval`, which is optional and needs its four `PASTE_` values first. | Do not bootstrap `chat` or `weekly-eval` just to clear this FAIL: start each only through its own procedure. Any other label is a required job that is not loaded: follow the [services section](../ops/runbook-lab-account-and-daemons.md#step-5-start-the-services-one-at-a-time-sudo) for it. Do not change launchd files just to remove a skip. A security-audit `services` FAIL is about file owners: see the next row. |
+| doctor `FAIL services` or `skip services` | Read the labels after `not loaded:` or inspect a skipped job with `sudo launchctl print system/com.homelab.NAME`. Before runbook step 5 every job is unloaded. `com.homelab.chat` stays unloaded until the pairing step in [ops/mac-mini-setup.md](../ops/mac-mini-setup.md#23-chat-through-the-broker-and-retiring-the-raw-shell-bot-239) section 23. `com.homelab.weekly-eval` is optional and needs its four `PASTE_` values first. | Record missing or unverifiable jobs for the operator. Leave activation of missing jobs to the separate deployment procedure, including `com.homelab.watchdog`, which runs the deployed interpreter as root at load, and older root-run `com.homelab.keepawake` definitions. A security-audit `services` FAIL concerns file ownership and modes. See the next row. |
 | `FAIL permissions`, `FAIL lab_account`, or a security-audit `deploy`, `services`, `config`, `data`, `public_key` or `private_key` FAIL | Compare with the stage table in Start here first. Then list the paths with `--details` and look at each with `ls -ld`. | A `deploy` or `services` FAIL after deployment: follow step 1 of "On the deployed Mac", and do not run the deployed build as yourself or as root. A `config` FAIL naming only `/etc/homelab/heartbeat-url` or `/etc/homelab/telegram-alert.json`, each a regular file owned by `lab` with mode `-rw-------`, from a deployed build older than #404 (such as `5105422`): a known bug in that build's audit (#403), not a permission fault ([STATUS.md](STATUS.md#waiting-on-the-owner-needs-sudo-hardware-or-a-decision), item 3). Leave the files as they are, since jobs running as `lab` read them, and run the audit again after the next update. Anything else: follow the [lab account isolation steps](../ops/runbook-lab-account-and-daemons.md#step-2-the-lab-account-directories-and-service-files-sudo). Do not use broad `chmod -R` or make `lab` an administrator. |
-| security-audit `loopback: FAIL` | Note which job's run failed: each run in step 2 uses one job's `LAB_MODEL_URL`, so check both even when one passes. Its host is not `127.0.0.1`, `localhost` or `::1`. Compare it with what the loaded job uses (step 3). | Set `LAB_MODEL_URL` in that definition to the loopback address of the local model server, `http://127.0.0.1:8080/v1` in [runbook step 4](../ops/runbook-lab-account-and-daemons.md#step-4-settings-the-service-files-need-sudo): `sudo plutil -replace EnvironmentVariables.LAB_MODEL_URL -string http://127.0.0.1:8080/v1 /Library/LaunchDaemons/com.homelab.NAME.plist`, then `sudo plutil -lint` that file. Reload the job with `bootout` and `bootstrap` as in step 3 (a `kickstart` keeps the old value), read `print` and repeat step 2. Never move the model server onto the LAN to make it reachable. |
+| security-audit `loopback: FAIL` | Note which job's run failed. Compare each job's `LAB_MODEL_URL` with what launchd has loaded (step 3). The permitted hosts are `127.0.0.1`, `localhost` and `::1`. | Record the incorrect setting for [Service recovery](#service-recovery). Runbook step 4 uses `http://127.0.0.1:8080/v1`. Keep the model server off the LAN. |
 | `FAIL versions` | Read doctor's own line: it names the Python that ran it. To ask that interpreter directly, use the path of the failing command: `"$REPO/.venv/bin/python" -V` in a checkout, `sudo -u lab /opt/homelab/.venv/bin/python -V` on the deployed Mac. The project requires Python 3.13 or later (`requires-python` in `pyproject.toml`). | In a checkout, build the environment as INSTALL.md section 3 says (`uv sync --locked`), which uses a Python that uv manages. On the deployed Mac the environment comes from runbook step 3 and the update runbook. Do not replace or upgrade the system Python to make the check pass. |
-| Supervisor will not start | Inspect its local error log and verify the public-key setting and deployment state. | [INSTALL.md](INSTALL.md), Troubleshooting. Do not use development-only unsigned flags on the deployed Mac. |
+| Supervisor will not start | Check `sudo -u lab /bin/ls -ld /var/log/homelab/supervisor.err`. If it is a regular file, read it with `sudo -u lab /usr/bin/tail -n 20 /var/log/homelab/supervisor.err`. Record access errors and any symlink or other file type as findings. | Verify the deployment and both public-key settings as in steps 1 to 3. Keep signature enforcement enabled. |
 | Model runs out of unified memory | Check the server's cache size and other apps' memory use. | The measured 32 GB setup requires `--prompt-cache-size 1`. Follow the model selection limits in [INSTALL.md](INSTALL.md); the 16 GB and 64 GB tiers are not validated. |
-| Update or rollback is needed | Review the current deployed commit, available backup, and queued work first. | Use `lab update --plan COMMIT` only with a known full commit hash. It **prints** the operator steps; it does not apply them. [The runbook](../ops/runbook-lab-account-and-daemons.md#updating-the-deployed-code) distinguishes rollback before and after a database migration. |
+| Update or rollback is needed | Review the current deployed commit, available backup, and queued work first. | From the operator's checkout, use `"$REPO/.venv/bin/python" -I -B -m lab.cli update --plan COMMIT` with a known full commit hash. This prints the operator steps. [The runbook](../ops/runbook-lab-account-and-daemons.md#updating-the-deployed-code) distinguishes rollback before and after a database migration. |
+
+## Service recovery
+
+Use these steps after diagnosis on a running installation. Before restarting
+any job here, require deployed `doctor` results of `ok` for `database` and
+`audit_chain`, and resolve unexpected account, ownership and permission
+findings from both diagnostics. An unreadable or broken chain stops recovery.
+Stop here if `doctor` reports a missing or unreadable database or a schema mismatch.
+Use the [update runbook](../ops/runbook-lab-account-and-daemons.md#updating-the-deployed-code)
+for planned migrations, with a verified backup, database writers stopped,
+and `migrate --check` passing on a copy before any writer starts. An idle
+queue alone cannot prevent the supervisor or tick from migrating the database
+at startup.
+
+For an already loaded `supervisor` or `tick` with stale settings, verify the
+definition that you would bootstrap:
+
+1. Require `deploy` and `services` to pass the operator's checkout
+   `security-audit`. Lint the installed plist with `plutil -lint`.
+2. Use `plutil -p` to compare the installed plist with the corresponding
+   definition under `/opt/homelab/ops/launchd` from the trusted deployed
+   commit. Require `Label` to equal `com.homelab.NAME`, `UserName` to equal
+   `lab`, the full ordered `ProgramArguments` to match, and the executable
+   selection to match, including any `Program` or `BundleProgram` key. Stop
+   if the definition is missing or any identity or executable check fails.
+3. If the installed value needs changing, use the expected values from
+   [runbook step 4](../ops/runbook-lab-account-and-daemons.md#step-4-settings-the-service-files-need-sudo).
+   Use `sudo plutil -replace EnvironmentVariables.KEY -string VALUE PLIST`
+   for an existing key, or `-insert` for an absent key. If only the loaded
+   value is stale, leave the file as it is. Repeat checks 1 and 2 after an edit.
+   Rerun the installed-settings diagnostics and require the key, loopback and
+   model checks to pass, and the installed revision to match `MODEL_REV`.
+   Resolve any other finding that affects the job before proceeding.
+4. Before stopping the supervisor or tick, check that the queue is idle with
+   `sudo -u lab /opt/homelab/.venv/bin/python -I -B -m lab.cli --db /var/homelab/lab.db status`.
+   Require a successful command and no queued, leased or running work.
+
+After those checks, set `NAME` to the verified loaded job (`supervisor` or
+`tick`). Reload its installed definition:
+
+```sh
+sudo launchctl bootout "system/com.homelab.$NAME" &&
+  sudo launchctl bootstrap system "/Library/LaunchDaemons/com.homelab.$NAME.plist"
+```
+
+Read `launchctl print` again to confirm the loaded user, program and settings,
+then repeat the deployed diagnosis. Keep root-run jobs and activation of
+unloaded jobs in the operator's deployment procedure.
+
+### Rerun the scheduled selftest
+
+Apply the database, audit-chain and permission checks above first. Run
+`sudo launchctl print system/com.homelab.selftest` and verify the **loaded**
+job's effective user is `lab`, its program and complete arguments match the
+trusted deployed `ops/launchd/com.homelab.selftest.plist`, and it uses the
+expected database (`/var/homelab/lab.db`) and alert configuration
+(`/etc/homelab/alert.json`). Compare the working directory and environment
+with the expected definition too. The installed file alone cannot establish
+what launchd will run. Stop if any value differs or if the output does not
+establish the user, executable or arguments.
+
+Once verified, `sudo launchctl kickstart system/com.homelab.selftest` runs
+the loaded job. It adds a result to the database's event log and can send an
+alert. Read both logs again as `lab`.
 
 ## When not to continue
 
