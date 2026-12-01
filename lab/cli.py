@@ -130,23 +130,78 @@ CONFIG_ARGS_ERROR = ("usage: lab config show [--json]\n"
                      "lab config: error: arguments not accepted; they are not repeated "
                      "here, since one may be a secret\n")
 
-# Anything matching these is redacted in `show`, so approving an action
-# never becomes a way to read a credential off the terminal.
-SECRET_HINTS = ("password", "token", "secret", "api_key", "apikey",
-                "credential", "authorization", "auth", "private_key")
+# Anything matching these is redacted in `show` and in the chat preview, so
+# approving an action never becomes a way to read a credential off the
+# terminal. A hint is matched against the key with case and separators
+# removed, so `X-API-Key`, `x_api_key` and `xApiKey` are one name.
+SECRET_HINTS = ("password", "passwd", "passphrase", "token", "secret", "apikey",
+                "privatekey", "signingkey", "credential", "cookie", "authorization",
+                "authorisation", "authorizer", "authoriser")
+_AUTHOR_WORDS = frozenset({"author", "authors", "coauthor", "coauthors", "authority",
+                           "authorities"})
+# A hump is a lower-case letter or digit before a capital (privateKey), or the
+# last capital of an acronym before a word (APIKey).
+_CAMEL_HUMP = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NOT_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def _is_secret_key(key: str) -> bool:
+    """True if a field name looks like a credential, however it is spelled.
+
+    Compatibility forms and accents are folded to plain letters first, and
+    any other character only separates words, so punctuation, accents or
+    fullwidth letters inside a hint do not hide it. Each hint is matched on
+    the joined words (`x-api-key` is `xapikey`). A look-alike letter from
+    another script still hides a hint: key names are a display aid, not a
+    boundary against whoever wrote the intent.
+    """
+    folded = "".join(ch for ch in unicodedata.normalize("NFKD", key)
+                     if not unicodedata.combining(ch))
+    words = [word for word in _NOT_ALNUM.split(_CAMEL_HUMP.sub(" ", folded).casefold())
+             if word]
+    normalized = "".join(words)
+    # Each recognized author word accounts for one occurrence of `auth`.
+    # Any other occurrence is sensitive, including across word boundaries.
+    return (any(hint in normalized for hint in SECRET_HINTS)
+            or normalized.count("auth") > sum(word in _AUTHOR_WORDS for word in words))
+
+
+def _redact_value(value: Any) -> Any:
+    """Walk JSON arrays as well as objects before rendering an approval.
+
+    Iterative on purpose: a size-limited intent can still nest deeper than
+    Python's recursion limit, and the preview must not crash on it.
+    """
+    root: list[Any] = [None]
+    pending: list[tuple[Any, Any, Any]] = [(value, root, 0)]
+    while pending:
+        source, parent, slot = pending.pop()
+        if isinstance(source, dict):
+            copy: dict[str, Any] = {}
+            parent[slot] = copy
+            for key, item in source.items():
+                if _is_secret_key(key):
+                    copy[key] = "<redacted>"
+                else:
+                    copy[key] = None  # keeps key order; filled below
+                    pending.append((item, copy, key))
+        elif isinstance(source, list):
+            items: list[Any] = [None] * len(source)
+            parent[slot] = items
+            pending.extend((item, items, index) for index, item in enumerate(source))
+        else:
+            parent[slot] = source
+    return root[0]
 
 
 def _redact(params: dict[str, Any]) -> dict[str, Any]:
-    """Mask values whose key looks like a credential."""
-    out: dict[str, Any] = {}
-    for key, value in params.items():
-        if any(hint in key.lower() for hint in SECRET_HINTS):
-            out[key] = "<redacted>"
-        elif isinstance(value, dict):
-            out[key] = _redact(value)
-        else:
-            out[key] = value
-    return out
+    """Mask credential-shaped keys at every depth of a JSON approval intent.
+
+    This is display-only: do not mutate the original intent, since the
+    approval must remain bound to its unredacted parameters and hash.
+    """
+    redacted: dict[str, Any] = _redact_value(params)
+    return redacted
 
 
 def _age(timestamp: str) -> str:
@@ -185,7 +240,8 @@ def _escape(text: object) -> str:
 _HEX_PREFIX = re.compile(r"^[0-9a-f]{4,64}$")
 
 
-def _find_approval(queue: TaskQueue, prefix: str) -> sqlite3.Row | None:
+def _find_approval(queue: TaskQueue, prefix: str, *, decision_only: bool = False
+                   ) -> sqlite3.Row | None:
     """The one approval a prefix names, or None after saying why not.
 
     A prefix that matches two approvals is refused rather than guessed at,
@@ -195,9 +251,12 @@ def _find_approval(queue: TaskQueue, prefix: str) -> sqlite3.Row | None:
     if not _HEX_PREFIX.match(prefix):
         print("An approval id prefix is 4 to 64 hex characters.", file=sys.stderr)
         return None
-    rows = queue._conn.execute(
-        "SELECT * FROM approvals WHERE substr(id, 1, ?) = ?", (len(prefix), prefix)
-    ).fetchall()
+    # Denial can proceed even when the stored intent is unreadable.
+    if decision_only:
+        query = "SELECT id, state FROM approvals WHERE substr(id, 1, ?) = ?"
+    else:
+        query = "SELECT * FROM approvals WHERE substr(id, 1, ?) = ?"
+    rows = queue._conn.execute(query, (len(prefix), prefix)).fetchall()
     if not rows:
         print(f"No approval matching {prefix!r}", file=sys.stderr)
         return None
@@ -234,6 +293,21 @@ def _refuse_unbound(row: sqlite3.Row) -> int:
     return 1
 
 
+def _refuse_undisplayable(approval_id: str, why: str) -> int:
+    """One line on stderr and nothing on stdout: a preview that cannot be
+    finished is not started, so there is no partial one to approve from."""
+    print(f"Approval {_escape(approval_id)}: {why}, so it cannot be displayed safely. "
+          f"Do not approve it unseen; deny it: deny {_escape(approval_id[:12])} --by <you>",
+          file=sys.stderr)
+    return 1
+
+
+def _is_sqlite_text_decode_error(exc: BaseException) -> bool:
+    # CPython raises this before returning a row. Its message can contain row data.
+    return (isinstance(exc, sqlite3.OperationalError)
+            and str(exc).startswith("Could not decode to UTF-8"))
+
+
 def cmd_approvals(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -> int:
     pending = policy.pending()
     if not pending:
@@ -252,11 +326,21 @@ def cmd_approvals(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespa
 
 def cmd_show(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -> int:
     """The important one. Never approve what you have not read."""
-    row = _find_approval(queue, args.id)
-    if row is None:
-        return 1
-
-    task = queue.get(row["task_id"])
+    approval_id = args.id
+    try:
+        row = _find_approval(queue, approval_id)
+        if row is None:
+            return 1
+        approval_id = row["id"]
+        task = queue.get(row["task_id"])
+    except sqlite3.OperationalError as exc:
+        if not _is_sqlite_text_decode_error(exc):
+            raise
+        return _refuse_undisplayable(approval_id, "its stored data cannot be decoded")
+    except (ValueError, RecursionError):
+        # SQLite's json_valid accepts a payload Python cannot decode, such as
+        # an integer longer than the int-to-string digit limit.
+        return _refuse_undisplayable(approval_id, "its task payload cannot be decoded")
     if task is None:
         print(f"Approval {_escape(row['id'])} points at a task that no longer exists",
               file=sys.stderr)
@@ -266,29 +350,44 @@ def cmd_show(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -
     intent = _bound_intent(row, task)
     if intent is None:
         return _refuse_unbound(row)
+    try:
+        rendered = json.dumps(_redact(intent), indent=2, sort_keys=True,
+                              ensure_ascii=True)
+    except (RecursionError, ValueError):
+        return _refuse_undisplayable(approval_id, "its intent cannot be rendered")
 
-    print(f"Approval   {_escape(row['id'])}")
-    print(f"State      {_escape(row['state'])}")
-    print(f"Requested  {_escape(row['requested_at'])}  ({_age(row['requested_at'])} ago)")
-    print(f"Reason     {_escape(row['reason'])}")
-    print()
-    print(f"Task       {_escape(task.id)}")
-    print(f"Title      {_escape(task.title)}")
-    print(f"Kind       {_escape(task.agent_kind)}")
-    print(f"Tier       {_escape(task.capability_tier)}")
-    print(f"State      {_escape(task.state)}")
-    print(f"Origin     {_escape(task.origin_type)} {_escape(task.origin_id or '')}".rstrip())
     trust = ("UNTRUSTED INPUT: approving one effect does not make it trusted"
              if task.tainted else "operator")
-    print(f"Trust      {trust}")
-    print(f"Sensitivity {_escape(task.sensitivity)}")
-    print()
-    print("This approval authorises EXACTLY this intent:")
-    print(json.dumps(_redact(intent), indent=2, sort_keys=True, ensure_ascii=True))
-    print()
-    print(f"Bound to   {_escape(row['action_hash'][:16])}...")
-    print("Changing any parameter, the state it acts on, or the policy "
-          "version invalidates this approval.")
+    preview = "\n".join((
+        f"Approval   {_escape(approval_id)}",
+        f"State      {_escape(row['state'])}",
+        f"Requested  {_escape(row['requested_at'])}  ({_age(row['requested_at'])} ago)",
+        f"Reason     {_escape(row['reason'])}",
+        "",
+        f"Task       {_escape(task.id)}",
+        f"Title      {_escape(task.title)}",
+        f"Kind       {_escape(task.agent_kind)}",
+        f"Tier       {_escape(task.capability_tier)}",
+        f"State      {_escape(task.state)}",
+        f"Origin     {_escape(task.origin_type)} {_escape(task.origin_id or '')}".rstrip(),
+        f"Trust      {trust}",
+        f"Sensitivity {_escape(task.sensitivity)}",
+        "",
+        "This approval authorises EXACTLY this intent:",
+        rendered,
+        "",
+        f"Bound to   {_escape(row['action_hash'][:16])}...",
+        "Changing any parameter, the state it acts on, or the policy "
+        "version invalidates this approval.",
+        "",
+    ))
+    # Verify that the destination can represent the entire preview faithfully.
+    try:
+        if sys.stdout.encoding is not None:
+            preview.encode(sys.stdout.encoding)
+    except UnicodeEncodeError:
+        return _refuse_undisplayable(approval_id, "the output encoding cannot represent it")
+    sys.stdout.write(preview)
     return 0
 
 
@@ -424,7 +523,7 @@ def _approve_with_signature(policy: PolicyEngine, row: sqlite3.Row, args: argpar
 
 
 def cmd_deny(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -> int:
-    row = _find_approval(queue, args.id)
+    row = _find_approval(queue, args.id, decision_only=True)
     if row is None:
         return 1
     if row["state"] != "pending":
@@ -2538,6 +2637,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return _dispatch(args)
     except (sqlite3.DatabaseError, MigrationError, OSError) as exc:
+        if _is_sqlite_text_decode_error(exc):
+            print("lab: stored database text cannot be decoded", file=sys.stderr)
+            return 1
         # A file that is not a database, a newer schema, a locked database, or a
         # path that cannot be opened is expected, so it prints one line. An OSError
         # with no file name (a reset connection, a timeout) is not a file problem,

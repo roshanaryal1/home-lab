@@ -99,6 +99,18 @@ They are a draft until the owner approves them.
 
 ### Fixed
 
+- Approval previews now redact credential-named fields within lists and nested
+  arrays as well as dictionaries. Display masking leaves persisted intents and
+  authorization hashes untouched, with CLI regressions for arrays (#437).
+  Redaction walks nested data without recursion. If Python cannot decode or
+  verify an intent, or `show` cannot render or encode the complete preview,
+  `show` prints a single refusal on stderr.
+  CLI and Telegram previews now match credential key names whatever their
+  case or separators, so `X-API-Key`, `privateKey`, `Proxy-Authorization` and
+  `Set-Cookie` are masked while `author` stays visible. SQLite text decoding
+  failures are reported without printing stored text, and chat previews that
+  cannot be rendered are refused in one line.
+
 - A known database or file error in the CLI prints one line, not a traceback.
   `--debug` keeps the traceback
   ([#331](https://github.com/roshanaryal1/home-lab/issues/331)).
