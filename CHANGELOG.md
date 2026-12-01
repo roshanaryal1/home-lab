@@ -9,6 +9,10 @@ They are a draft until the owner approves them.
 
 ### Added
 
+- Safe first-response installation troubleshooting, including health/permission
+  checks, recovery boundaries and a standard fresh-Mac validation record.
+  These docs do not claim a new hardware test passed (#435).
+
 - `lab config show [--json]`: a read-only, fixed-allowlist view of whether
   documented environment settings are set. It prints no raw values and groups
   secret variables without revealing their names. It works without a queue

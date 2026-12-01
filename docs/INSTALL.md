@@ -406,6 +406,14 @@ permissions, or show what a launchd daemon has in its own environment. Use
 
 ## Troubleshooting
 
+For a fuller read-only-first diagnosis of database, operator-key, model,
+backup, service and permission failures, start with
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md). It distinguishes `ok`, `FAIL`
+and `skip`, and explains how to share redacted diagnostic evidence.
+For a real second-Mac test, use the
+[installation validation record](../ops/install-validation-template.md);
+a written guide is not a successful fresh-install test.
+
 ### The prerequisite check fails
 
 Run it again and fix only the item it reports. It is intentionally
@@ -419,9 +427,9 @@ reproducible installation.
 
 ### The supervisor refuses to start
 
-Read `/var/log/homelab/supervisor.err` (with `sudo`) and confirm that
-`LAB_OPERATOR_PUBKEY` points to the installed public key. A missing operator
-public key is a fail-closed condition for task execution.
+Use the supervisor row in [TROUBLESHOOTING.md](TROUBLESHOOTING.md#interpret-common-checks)
+to read the error log as `lab` and check the configured and loaded public-key
+paths. A missing operator public key blocks task execution.
 
 ### The model does not fit
 
