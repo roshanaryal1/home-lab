@@ -17,6 +17,8 @@ remaining acceptance gate belongs to [#188](https://github.com/roshanaryal1/home
   operator account and not an administrator: **NOT RUN**
 - Existing lab/deployment on this machine: **NOT RUN**
 - Repository commit (full SHA): **NOT RUN**
+- Deployed code commit the `lab` account runs (full SHA; say if it differs
+  from the repository commit): **NOT RUN**
 - `uv --version`, Python version and lockfile state: **NOT RUN**
 - Model repository and pinned weight revision (no local path): **NOT RUN**
 - Backup volume: present / absent / not tested: **NOT RUN**
