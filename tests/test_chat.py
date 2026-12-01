@@ -407,8 +407,11 @@ def test_approve_masks_header_style_credentials_and_keeps_the_author(lab: Lab) -
     assert task_id is not None
     approval = PolicyEngine(lab.queue._conn).authorize_tool(
         task_id, "connector.call",
-        {"connector": "x", "path": "/", "author": "Alice",
+        {"connector": "x", "path": "/", "authorName": "Alice",
+         "author": {"name": "Bob", "passphrase": "canary-author-passphrase"},
+         "authority": {"name": "Carol", "signingKey": "canary-authority-signing-key"},
          "requests": [{"headers": {"X-API-Key": "canary-chat-x-api-key",
+                                   "X-Amz-CustomAuthorizer-Signature": "canary-chat-signature",
                                    "Set-Cookie": "canary-chat-cookie"}},
                       {"privateKey": "canary-chat-private-key"}]},
         Tier.APPROVE).approval_id
@@ -416,10 +419,14 @@ def test_approve_masks_header_style_credentials_and_keeps_the_author(lab: Lab) -
     lab.say(f"/approve {approval[:12]}")
     recipient, reply = lab.server.sent[-1]
     assert recipient == OWNER
-    for canary in ("canary-chat-x-api-key", "canary-chat-cookie", "canary-chat-private-key"):
+    for canary in ("canary-chat-x-api-key", "canary-chat-cookie", "canary-chat-private-key",
+                   "canary-chat-signature", "canary-author-passphrase",
+                   "canary-authority-signing-key"):
         assert canary not in reply
-    assert '"author": "Alice"' in reply
-    for key in ("X-API-Key", "Set-Cookie", "privateKey"):
+    assert '"authorName": "Alice"' in reply
+    assert '"name": "Bob"' in reply and '"name": "Carol"' in reply
+    for key in ("X-API-Key", "Set-Cookie", "privateKey", "X-Amz-CustomAuthorizer-Signature",
+                "passphrase", "signingKey"):
         assert f'"{key}": "<redacted>"' in reply
 
 

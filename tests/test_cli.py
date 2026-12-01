@@ -7,14 +7,16 @@ everything reported success.
 
 from __future__ import annotations
 
+import io
 import json
+import sqlite3
 import sys
 import tomllib
 from pathlib import Path
 
 import pytest
 
-from lab.cli import _redact, main
+from lab.cli import _redact, build_parser, cmd_deny, main
 from lab.policy import PolicyEngine
 from lab.queue import TaskQueue
 from lab.supervisor import Supervisor, SupervisorConfig
@@ -314,20 +316,85 @@ def test_show_refuses_in_one_line_when_the_task_payload_cannot_be_decoded(
     assert "Traceback" not in captured.err
 
 
+@pytest.mark.safety
+@pytest.mark.parametrize("boundary", ["lab.cli._find_approval", "lab.queue.TaskQueue.get"])
+@pytest.mark.parametrize("debug", [False, True])
+def test_show_refuses_to_print_a_sqlite_text_decoding_diagnostic(
+        db: Path, capsys, monkeypatch, boundary: str, debug: bool) -> None:
+    canary = "canary-row-decoding"
+    with TaskQueue(db, owner="t") as q:
+        policy = PolicyEngine(q._conn)
+        task = q.get(q.add_task("review call", capability_tier="approve",
+                                payload={"api_key": canary}))
+        approval = policy.request_approval(task, "review the call")
+
+    def fail_to_read(*_args: object) -> None:
+        raise sqlite3.OperationalError(f"Could not decode to UTF-8 column with text '{canary}'")
+
+    monkeypatch.setattr(boundary, fail_to_read)
+    flags = ["--debug"] if debug else []
+    assert run(db, *flags, "show", approval[:8]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert len(captured.err.splitlines()) == 1
+    assert "cannot be displayed safely" in captured.err
+    assert canary not in captured.err
+
+
+@pytest.mark.safety
+def test_show_refuses_the_whole_preview_when_stdout_cannot_encode_the_title(
+        db: Path, capsys, monkeypatch) -> None:
+    with TaskQueue(db, owner="t") as q:
+        policy = PolicyEngine(q._conn)
+        task = q.get(q.add_task("send résumé", capability_tier="approve"))
+        approval = policy.request_approval(task, "review the task")
+
+    output = io.BytesIO()
+    with io.TextIOWrapper(output, encoding="ascii", errors="strict") as stream:
+        monkeypatch.setattr(sys, "stdout", stream)
+        assert run(db, "show", approval[:8]) == 1
+        stream.flush()
+        assert output.getvalue() == b""
+    captured = capsys.readouterr()
+    assert len(captured.err.splitlines()) == 1
+    assert "cannot be displayed safely" in captured.err
+
+
+@pytest.mark.safety
+def test_deny_can_act_without_reading_the_approval_intent(db: Path) -> None:
+    with TaskQueue(db, owner="t") as q:
+        policy = PolicyEngine(q._conn)
+        task = q.get(q.add_task("review call", capability_tier="approve"))
+        approval = policy.request_approval(task, "review the call")
+
+        def authorize(action, table, column, _db_name, _trigger):
+            if action == sqlite3.SQLITE_READ and (table, column) == ("approvals", "intent"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        q._conn.set_authorizer(authorize)
+        args = build_parser().parse_args(["deny", approval[:8], "--by", "operator"])
+        assert cmd_deny(q, policy, args) == 0
+        state = q._conn.execute("SELECT state FROM approvals WHERE id = ?", (approval,))
+        assert state.fetchone()["state"] == "denied"
+
+
 # Each spelling a client, gateway or SDK uses for the same credential field.
 CREDENTIAL_KEY_SPELLINGS = (
     "X-API-Key", "x-api-key", "X_API_KEY", "xApiKey", "api-key", "apiKey", "APIKey",
     "privateKey", "private-key", "PrivateKey", "PRIVATE_KEY", "private.key",
     "Authorization", "Proxy-Authorization", "proxyAuthorization", "Authorisation",
+    "Author-Ization", "Author-Isation",
     "Cookie", "Set-Cookie", "setCookie",
     "clientSecret", "client_secret", "accessToken", "X-Auth-Token", "refresh-token",
-    "db_password", "PASSWORD", "credentials",
+    "db_password", "PASSWORD", "credentials", "passwd", "passPhrase", "signing-key",
     "auth", "Auth", "X-aUtH", "basicAuth", "basic_auth", "OAuth", "oauth2", "OAuth2", "authKey",
     "auth_order", "authentication", "X-Amz-Security-Token",
     # Run-together lower-case names the original substring rule masked: the
     # `author` fix must not unmask them.
     "proxyauth", "authcode", "authn", "authz", "xauth", "authheader", "httpauth",
-    "authconfig",
+    "authconfig", "X-Amz-CustomAuthorizer-Signature", "customauthorizer", "authorizer",
+    "X-Amz-Custom-Author-Izer-Signature", "customAuthorIser",
     # Fullwidth letters, and a zero-width space inside a hint.
     "\uff21\uff35\uff34\uff28", "pass\u200bword",
 )
@@ -360,8 +427,11 @@ def test_redact_keeps_author_fields_visible_next_to_a_masked_authorization() -> 
 @pytest.mark.safety
 def test_show_hides_header_style_credentials_and_keeps_the_author(db: Path, capsys) -> None:
     payload = {"operations": [
-        {"url": "https://example.com/upload", "author": "Alice",
+        {"url": "https://example.com/upload", "authorName": "Alice",
+         "author": {"name": "Bob", "passwd": "canary-author-passwd"},
+         "authority": {"name": "Carol", "signingKey": "canary-authority-signing-key"},
          "headers": {"X-API-Key": "canary-x-api-key",
+                     "X-Amz-CustomAuthorizer-Signature": "canary-authorizer-signature",
                      "Proxy-Authorization": "canary-proxy-auth",
                      "Cookie": "canary-cookie", "Set-Cookie": "canary-set-cookie"}},
         [{"privateKey": "canary-private-key", "private-key": "canary-kebab-key"}],
@@ -374,9 +444,12 @@ def test_show_hides_header_style_credentials_and_keeps_the_author(db: Path, caps
     assert run(db, "show", approval[:8]) == 0
     out = capsys.readouterr().out
     for canary in ("canary-x-api-key", "canary-proxy-auth", "canary-cookie",
-                   "canary-set-cookie", "canary-private-key", "canary-kebab-key"):
+                   "canary-set-cookie", "canary-private-key", "canary-kebab-key",
+                   "canary-author-passwd", "canary-authority-signing-key",
+                   "canary-authorizer-signature"):
         assert canary not in out
-    assert '"author": "Alice"' in out
+    assert '"authorName": "Alice"' in out
+    assert '"name": "Bob"' in out and '"name": "Carol"' in out
     assert "https://example.com/upload" in out
     with TaskQueue(db, owner="t") as q:
         assert q.get(task.id).payload == payload
