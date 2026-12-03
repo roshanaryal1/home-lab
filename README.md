@@ -69,6 +69,11 @@ agent may hold, and the staged rollout, are in ADR 0006.
 
 ## Install on your own Mac
 
+If an installation or its security checks fail, use the
+[read-only troubleshooting guide](docs/TROUBLESHOOTING.md).
+The [fresh-Mac validation record](ops/install-validation-template.md)
+provides a checklist for #188 without claiming the test already passed.
+
 New users should start with [docs/INSTALL.md](docs/INSTALL.md). It covers requirements, RAM-based model selection, the read-only prerequisite check, installation, first run, backup variables and uninstall. The deployment runbook is linked from there for the system-level launchd setup.
 
 ## Running on the Mac mini
@@ -228,6 +233,7 @@ step ([#87](https://github.com/roshanaryal1/home-lab/issues/87)).
 ```sh
 uv run python -m lab.cli status [--json] [--alert-config F] [--stalled-minutes N]   # queue, worker health, counters and stalled tasks, exit 2 if unhealthy
 uv run python -m lab.cli doctor                   # read-only check: database, operator key, model, disk, backup, selftest, audit chain; exit 1 if any fails
+.venv/bin/python -B -m lab.cli config show [--json]   # read-only set/unset for documented LAB_* settings, no values; no database needed; not via uv run, which can sync .venv first
 # read-only: memory, the action log and task results as JSON and Markdown, in a new private folder in DIR
 uv run python -m lab.cli export --to DIR
 uv run python -m lab.cli security-audit [--details]   # read-only check of owners, modes, the operator key and the loopback model URL, exit 1 if any fails
@@ -340,6 +346,15 @@ tests/               pytest suite
 ```
 
 ## Running the tests
+
+The `shell-lint` workflow checks tracked `*.sh` files without executing
+them. See [docs/SHELL-VALIDATION.md](docs/SHELL-VALIDATION.md) for the
+checker, severity threshold and limits.
+
+The `supply-chain` workflow audits locked Python dependencies and saves a
+CycloneDX SBOM on every PR. Its reproducible commands, network requirements
+and coverage limits are in [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md).
+
 
 ```sh
 uv sync --locked --extra dev   # exact Python from .python-version, deps from uv.lock
