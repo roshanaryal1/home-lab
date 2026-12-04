@@ -35,6 +35,7 @@ Usage:
     python3 -m lab.cli eval run|rerun ...
     python3 -m lab.cli status [--json] [--since-hours N] [--stall-seconds N] [--stalled-minutes N]
     python3 -m lab.cli doctor
+    .venv/bin/python -B -m lab.cli config show [--json]
     python3 -m lab.cli export --to DIR
     python3 -m lab.cli security-audit [--details]
     python3 -m lab.cli backup [--to DIR] [--artifacts DIR] [--keep N] [--alert-config FILE]
@@ -65,11 +66,11 @@ import sys
 import tempfile
 import time
 import unicodedata
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -78,6 +79,7 @@ from lab import (
     alert,
     audit,
     backup,
+    config_view,
     control,
     deadman,
     doctor,
@@ -120,23 +122,86 @@ from lab.vault import Vault
 
 DEFAULT_DB = Path.home() / ".local" / "share" / "home-lab" / "lab.db"
 
-# Anything matching these is redacted in `show`, so approving an action
-# never becomes a way to read a credential off the terminal.
-SECRET_HINTS = ("password", "token", "secret", "api_key", "apikey",
-                "credential", "authorization", "auth", "private_key")
+# argparse quotes the word it rejects ("ignored explicit argument 'X'",
+# "unrecognized arguments: X"), and a `lab config` invocation may carry a secret by
+# mistake, as in `lab config show --json="$LAB_SECRET_TOKEN"`. Its argument errors
+# print this fixed text instead, exit 2, and repeat nothing that was typed (#428).
+CONFIG_ARGS_ERROR = ("usage: lab config show [--json]\n"
+                     "lab config: error: arguments not accepted; they are not repeated "
+                     "here, since one may be a secret\n")
+
+# Anything matching these is redacted in `show` and in the chat preview, so
+# approving an action never becomes a way to read a credential off the
+# terminal. A hint is matched against the key with case and separators
+# removed, so `X-API-Key`, `x_api_key` and `xApiKey` are one name.
+SECRET_HINTS = ("password", "passwd", "passphrase", "token", "secret", "apikey",
+                "privatekey", "signingkey", "credential", "cookie", "authorization",
+                "authorisation", "authorizer", "authoriser")
+_AUTHOR_WORDS = frozenset({"author", "authors", "coauthor", "coauthors", "authority",
+                           "authorities"})
+# A hump is a lower-case letter or digit before a capital (privateKey), or the
+# last capital of an acronym before a word (APIKey).
+_CAMEL_HUMP = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_NOT_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def _is_secret_key(key: str) -> bool:
+    """True if a field name looks like a credential, however it is spelled.
+
+    Compatibility forms and accents are folded to plain letters first, and
+    any other character only separates words, so punctuation, accents or
+    fullwidth letters inside a hint do not hide it. Each hint is matched on
+    the joined words (`x-api-key` is `xapikey`). A look-alike letter from
+    another script still hides a hint: key names are a display aid, not a
+    boundary against whoever wrote the intent.
+    """
+    folded = "".join(ch for ch in unicodedata.normalize("NFKD", key)
+                     if not unicodedata.combining(ch))
+    words = [word for word in _NOT_ALNUM.split(_CAMEL_HUMP.sub(" ", folded).casefold())
+             if word]
+    normalized = "".join(words)
+    # Each recognized author word accounts for one occurrence of `auth`.
+    # Any other occurrence is sensitive, including across word boundaries.
+    return (any(hint in normalized for hint in SECRET_HINTS)
+            or normalized.count("auth") > sum(word in _AUTHOR_WORDS for word in words))
+
+
+def _redact_value(value: Any) -> Any:
+    """Walk JSON arrays as well as objects before rendering an approval.
+
+    Iterative on purpose: a size-limited intent can still nest deeper than
+    Python's recursion limit, and the preview must not crash on it.
+    """
+    root: list[Any] = [None]
+    pending: list[tuple[Any, Any, Any]] = [(value, root, 0)]
+    while pending:
+        source, parent, slot = pending.pop()
+        if isinstance(source, dict):
+            copy: dict[str, Any] = {}
+            parent[slot] = copy
+            for key, item in source.items():
+                if _is_secret_key(key):
+                    copy[key] = "<redacted>"
+                else:
+                    copy[key] = None  # keeps key order; filled below
+                    pending.append((item, copy, key))
+        elif isinstance(source, list):
+            items: list[Any] = [None] * len(source)
+            parent[slot] = items
+            pending.extend((item, items, index) for index, item in enumerate(source))
+        else:
+            parent[slot] = source
+    return root[0]
 
 
 def _redact(params: dict[str, Any]) -> dict[str, Any]:
-    """Mask values whose key looks like a credential."""
-    out: dict[str, Any] = {}
-    for key, value in params.items():
-        if any(hint in key.lower() for hint in SECRET_HINTS):
-            out[key] = "<redacted>"
-        elif isinstance(value, dict):
-            out[key] = _redact(value)
-        else:
-            out[key] = value
-    return out
+    """Mask credential-shaped keys at every depth of a JSON approval intent.
+
+    This is display-only: do not mutate the original intent, since the
+    approval must remain bound to its unredacted parameters and hash.
+    """
+    redacted: dict[str, Any] = _redact_value(params)
+    return redacted
 
 
 def _age(timestamp: str) -> str:
@@ -175,7 +240,8 @@ def _escape(text: object) -> str:
 _HEX_PREFIX = re.compile(r"^[0-9a-f]{4,64}$")
 
 
-def _find_approval(queue: TaskQueue, prefix: str) -> sqlite3.Row | None:
+def _find_approval(queue: TaskQueue, prefix: str, *, decision_only: bool = False
+                   ) -> sqlite3.Row | None:
     """The one approval a prefix names, or None after saying why not.
 
     A prefix that matches two approvals is refused rather than guessed at,
@@ -185,9 +251,12 @@ def _find_approval(queue: TaskQueue, prefix: str) -> sqlite3.Row | None:
     if not _HEX_PREFIX.match(prefix):
         print("An approval id prefix is 4 to 64 hex characters.", file=sys.stderr)
         return None
-    rows = queue._conn.execute(
-        "SELECT * FROM approvals WHERE substr(id, 1, ?) = ?", (len(prefix), prefix)
-    ).fetchall()
+    # Denial can proceed even when the stored intent is unreadable.
+    if decision_only:
+        query = "SELECT id, state FROM approvals WHERE substr(id, 1, ?) = ?"
+    else:
+        query = "SELECT * FROM approvals WHERE substr(id, 1, ?) = ?"
+    rows = queue._conn.execute(query, (len(prefix), prefix)).fetchall()
     if not rows:
         print(f"No approval matching {prefix!r}", file=sys.stderr)
         return None
@@ -224,6 +293,21 @@ def _refuse_unbound(row: sqlite3.Row) -> int:
     return 1
 
 
+def _refuse_undisplayable(approval_id: str, why: str) -> int:
+    """One line on stderr and nothing on stdout: a preview that cannot be
+    finished is not started, so there is no partial one to approve from."""
+    print(f"Approval {_escape(approval_id)}: {why}, so it cannot be displayed safely. "
+          f"Do not approve it unseen; deny it: deny {_escape(approval_id[:12])} --by <you>",
+          file=sys.stderr)
+    return 1
+
+
+def _is_sqlite_text_decode_error(exc: BaseException) -> bool:
+    # CPython raises this before returning a row. Its message can contain row data.
+    return (isinstance(exc, sqlite3.OperationalError)
+            and str(exc).startswith("Could not decode to UTF-8"))
+
+
 def cmd_approvals(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -> int:
     pending = policy.pending()
     if not pending:
@@ -242,11 +326,21 @@ def cmd_approvals(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespa
 
 def cmd_show(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -> int:
     """The important one. Never approve what you have not read."""
-    row = _find_approval(queue, args.id)
-    if row is None:
-        return 1
-
-    task = queue.get(row["task_id"])
+    approval_id = args.id
+    try:
+        row = _find_approval(queue, approval_id)
+        if row is None:
+            return 1
+        approval_id = row["id"]
+        task = queue.get(row["task_id"])
+    except sqlite3.OperationalError as exc:
+        if not _is_sqlite_text_decode_error(exc):
+            raise
+        return _refuse_undisplayable(approval_id, "its stored data cannot be decoded")
+    except (ValueError, RecursionError):
+        # SQLite's json_valid accepts a payload Python cannot decode, such as
+        # an integer longer than the int-to-string digit limit.
+        return _refuse_undisplayable(approval_id, "its task payload cannot be decoded")
     if task is None:
         print(f"Approval {_escape(row['id'])} points at a task that no longer exists",
               file=sys.stderr)
@@ -256,29 +350,44 @@ def cmd_show(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -
     intent = _bound_intent(row, task)
     if intent is None:
         return _refuse_unbound(row)
+    try:
+        rendered = json.dumps(_redact(intent), indent=2, sort_keys=True,
+                              ensure_ascii=True)
+    except (RecursionError, ValueError):
+        return _refuse_undisplayable(approval_id, "its intent cannot be rendered")
 
-    print(f"Approval   {_escape(row['id'])}")
-    print(f"State      {_escape(row['state'])}")
-    print(f"Requested  {_escape(row['requested_at'])}  ({_age(row['requested_at'])} ago)")
-    print(f"Reason     {_escape(row['reason'])}")
-    print()
-    print(f"Task       {_escape(task.id)}")
-    print(f"Title      {_escape(task.title)}")
-    print(f"Kind       {_escape(task.agent_kind)}")
-    print(f"Tier       {_escape(task.capability_tier)}")
-    print(f"State      {_escape(task.state)}")
-    print(f"Origin     {_escape(task.origin_type)} {_escape(task.origin_id or '')}".rstrip())
     trust = ("UNTRUSTED INPUT: approving one effect does not make it trusted"
              if task.tainted else "operator")
-    print(f"Trust      {trust}")
-    print(f"Sensitivity {_escape(task.sensitivity)}")
-    print()
-    print("This approval authorises EXACTLY this intent:")
-    print(json.dumps(_redact(intent), indent=2, sort_keys=True, ensure_ascii=True))
-    print()
-    print(f"Bound to   {_escape(row['action_hash'][:16])}...")
-    print("Changing any parameter, the state it acts on, or the policy "
-          "version invalidates this approval.")
+    preview = "\n".join((
+        f"Approval   {_escape(approval_id)}",
+        f"State      {_escape(row['state'])}",
+        f"Requested  {_escape(row['requested_at'])}  ({_age(row['requested_at'])} ago)",
+        f"Reason     {_escape(row['reason'])}",
+        "",
+        f"Task       {_escape(task.id)}",
+        f"Title      {_escape(task.title)}",
+        f"Kind       {_escape(task.agent_kind)}",
+        f"Tier       {_escape(task.capability_tier)}",
+        f"State      {_escape(task.state)}",
+        f"Origin     {_escape(task.origin_type)} {_escape(task.origin_id or '')}".rstrip(),
+        f"Trust      {trust}",
+        f"Sensitivity {_escape(task.sensitivity)}",
+        "",
+        "This approval authorises EXACTLY this intent:",
+        rendered,
+        "",
+        f"Bound to   {_escape(row['action_hash'][:16])}...",
+        "Changing any parameter, the state it acts on, or the policy "
+        "version invalidates this approval.",
+        "",
+    ))
+    # Verify that the destination can represent the entire preview faithfully.
+    try:
+        if sys.stdout.encoding is not None:
+            preview.encode(sys.stdout.encoding)
+    except UnicodeEncodeError:
+        return _refuse_undisplayable(approval_id, "the output encoding cannot represent it")
+    sys.stdout.write(preview)
     return 0
 
 
@@ -414,7 +523,7 @@ def _approve_with_signature(policy: PolicyEngine, row: sqlite3.Row, args: argpar
 
 
 def cmd_deny(queue: TaskQueue, policy: PolicyEngine, args: argparse.Namespace) -> int:
-    row = _find_approval(queue, args.id)
+    row = _find_approval(queue, args.id, decision_only=True)
     if row is None:
         return 1
     if row["state"] != "pending":
@@ -542,10 +651,53 @@ def cmd_memory_budget(args: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="lab", description="Operate the home lab."
-    )
+class _Parser(argparse.ArgumentParser):
+    """With ``quiet_errors`` set, an argument error prints CONFIG_ARGS_ERROR, never the
+    message argparse built, since that message quotes what was typed (#428)."""
+
+    quiet_errors = False
+
+    def error(self, message: str) -> NoReturn:
+        if self.quiet_errors:
+            self.exit(2, CONFIG_ARGS_ERROR)
+        super().error(message)
+
+
+class _QuietParser(_Parser):
+    # argparse uses the current parser's class when creating its descendants.
+    quiet_errors = True
+
+
+@dataclass(frozen=True)
+class _EnvDefault:
+    """A path option's default, read from the environment only once a command is chosen.
+
+    A ``default=`` is evaluated while the parser is built, which happens for every
+    command, so reading os.environ there read these values even for `lab config show`,
+    which reads names only (#428). Only the chosen command's defaults reach the
+    namespace, and main resolves them there.
+    """
+
+    name: str
+    fallback: str | None = None
+
+    def resolve(self) -> Path | None:
+        if self.fallback is not None:
+            return Path(os.environ.get(self.name, self.fallback))
+        value = os.environ.get(self.name)       # unset and empty both mean no key
+        return Path(value) if value else None
+
+
+def _resolve_env_defaults(args: argparse.Namespace) -> None:
+    for dest, value in list(vars(args).items()):
+        if isinstance(value, _EnvDefault):
+            setattr(args, dest, value.resolve())
+
+
+def build_parser(*, quiet_errors: bool = False) -> argparse.ArgumentParser:
+    """Use fixed errors for config parsers and, if requested, the entire parser tree."""
+    parser_class = _QuietParser if quiet_errors else _Parser
+    parser = parser_class(prog="lab", description="Operate the home lab.")
     parser.add_argument("--version", action="version", version=f"lab {_version()}")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB,
                         help=f"database path (default: {DEFAULT_DB})")
@@ -577,8 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--expires-at", default=None,
                          help="with --signature: the window end `--request` printed")
     approve.add_argument("--operator-pubkey", type=Path,
-                         default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                                  if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                         default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                          help="the key a --signature is checked with")
 
     deny = sub.add_parser("deny", help="refuse an approval")
@@ -677,12 +828,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     mc = sub.add_parser("mcp", help="operator-signed MCP servers: snapshot what to sign, list")
     mc.add_argument("--servers", type=Path,
-                    default=Path(os.environ.get("LAB_MCP_SERVERS", "/etc/homelab/mcp.json")),
+                    default=_EnvDefault("LAB_MCP_SERVERS", "/etc/homelab/mcp.json"),
                     help="the JSON list of server entries "
                          "(default: $LAB_MCP_SERVERS or /etc/homelab/mcp.json)")
     mc.add_argument("--operator-pubkey", type=Path,
-                    default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                             if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                    default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                     help="the key every entry must be signed with "
                          "(default: $LAB_OPERATOR_PUBKEY)")
     mc_sub = mc.add_subparsers(dest="mcp_command", required=True)
@@ -701,13 +851,11 @@ def build_parser() -> argparse.ArgumentParser:
     rp = sub.add_parser("repo", help="operator-signed repository sources and where each "
                                      "acquired repository came from (ADR 0008)")
     rp.add_argument("--sources", type=Path,
-                    default=Path(os.environ.get("LAB_REPO_SOURCES",
-                                                "/etc/homelab/sources.json")),
+                    default=_EnvDefault("LAB_REPO_SOURCES", "/etc/homelab/sources.json"),
                     help="the JSON list of source entries "
                          "(default: $LAB_REPO_SOURCES or /etc/homelab/sources.json)")
     rp.add_argument("--operator-pubkey", type=Path,
-                    default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                             if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                    default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                     help="the key every entry must be signed with "
                          "(default: $LAB_OPERATOR_PUBKEY)")
     rp_sub = rp.add_subparsers(dest="repo_command", required=True)
@@ -822,6 +970,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="with --alert-config, also send one short alert when every check "
                      "passes, so a result arrives every morning")
     sub.add_parser("doctor", help="read-only health check: exit 1 if any check fails")
+    cfg = sub.add_parser("config", help="inspect configuration presence, never values")
+    cfg.quiet_errors = True
+    cfg_sub = cfg.add_subparsers(dest="config_command", required=True, parser_class=_QuietParser)
+    cfg_show = cfg_sub.add_parser("show", help="show set/unset for documented settings")
+    cfg_show.add_argument("--json", action="store_true", help="output statuses as JSON")
     inj = sub.add_parser("injection-suite", help="run the public injection suite (#368) in "
                          "throwaway labs; exit 1 if any attack succeeds")
     inj.add_argument("--version", default=None, help="suite version (default: the latest)")
@@ -933,8 +1086,7 @@ def build_parser() -> argparse.ArgumentParser:
     ctl.add_argument("--signature", default=None,
                      help="a resume signature made by `operator sign-resume`")
     ctl.add_argument("--operator-pubkey", type=Path,
-                     default=(Path(os.environ["LAB_OPERATOR_PUBKEY"])
-                              if os.environ.get("LAB_OPERATOR_PUBKEY") else None),
+                     default=_EnvDefault("LAB_OPERATOR_PUBKEY"),
                      help="the key a --signature is checked with (default: the deployed key, "
                           "or $LAB_OPERATOR_PUBKEY)")
 
@@ -1333,6 +1485,17 @@ def cmd_injection_suite(args: argparse.Namespace) -> int:
         for line in injection_suite.format_report(report).splitlines():
             print(_escape(line))
     return 0 if report.passed else 1
+
+
+def cmd_config_show(args: argparse.Namespace) -> int:
+    """Read only the process environment, not the database or any secret values."""
+    settings = config_view.snapshot(os.environ)
+    if args.json:
+        print(json.dumps(settings, indent=2, sort_keys=True))
+    else:
+        for key, status in settings.items():
+            print(f"{key}: {status}")
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -2418,6 +2581,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return cmd_selftest(args)
     if args.command == "doctor":
         return cmd_doctor(args)
+    if args.command == "config":
+        return cmd_config_show(args)
     if args.command == "injection-suite":
         return cmd_injection_suite(args)
     if args.command == "security-audit":
@@ -2464,10 +2629,17 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    words = sys.argv[1:] if argv is None else argv
+    # A misplaced option can make argparse choose a different command, as in
+    # `lab --db config show`. Use fixed errors across the tree if `config` appears.
+    args = build_parser(quiet_errors="config" in words).parse_args(words)
+    _resolve_env_defaults(args)
     try:
         return _dispatch(args)
     except (sqlite3.DatabaseError, MigrationError, OSError) as exc:
+        if _is_sqlite_text_decode_error(exc):
+            print("lab: stored database text cannot be decoded", file=sys.stderr)
+            return 1
         # A file that is not a database, a newer schema, a locked database, or a
         # path that cannot be opened is expected, so it prints one line. An OSError
         # with no file name (a reset connection, a timeout) is not a file problem,
