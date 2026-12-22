@@ -3,7 +3,7 @@
 Do these in order on the mini itself. Everything here comes from the
 reference architecture produced by the companion study
 (`analysis/consensus/reference-architecture.md` in
-[roshanaryal1/llm-architects](https://github.com/roshanaryal1/llm-architects)),
+[roshanaryal1/llms-as-systems-architects](https://github.com/roshanaryal1/llms-as-systems-architects)),
 sections 10 to 13. Where the study's systems disagreed, the
 `[adjudicated]` choice is the one written down here.
 

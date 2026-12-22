@@ -16,7 +16,7 @@ This is the **build**. The **design** came first, from a controlled
 study: one frozen prompt was given to eleven frontier LLM systems,
 each answer was captured verbatim, and the points of agreement and
 disagreement were adjudicated into a reference architecture. That study
-is [roshanaryal1/llm-architects](https://github.com/roshanaryal1/llm-architects);
+is [roshanaryal1/llms-as-systems-architects](https://github.com/roshanaryal1/llms-as-systems-architects);
 the spec this repo implements is its
 `analysis/consensus/reference-architecture.md`.
 
